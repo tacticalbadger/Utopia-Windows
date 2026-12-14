@@ -171,8 +171,10 @@ internal static partial class GitHub
         var (text, _) = Api(release);
         var name = Uri.UnescapeDataString(match.Groups["name"].Value);
         var asset = JsonX.Parse(text).Arr("assets").Objects().FirstOrDefault(entry => entry.Str("name") == name);
-        if (asset.Int("id") is not { } id) return null;
-        return Request(token, $"repos/{repository}/releases/assets/{id}", "application/octet-stream");
+        // The file's own address in the API, as GitHub gives it.
+        const string api = "https://api.github.com/";
+        if (asset.Str("url") is not { } url || !url.StartsWith(api + $"repos/{repository}/releases/assets/", StringComparison.OrdinalIgnoreCase)) return null;
+        return Request(token, url[api.Length..], "application/octet-stream");
     }
 }
 

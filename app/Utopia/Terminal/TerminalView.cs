@@ -58,6 +58,9 @@ internal sealed class TerminalView : Grid
         Children.Add(bar);
         Focusable = true;
         FocusVisualStyle = null;
+        // Copy and Paste in the Edit menu, when a terminal has the keyboard.
+        CommandBindings.Add(new CommandBinding(ApplicationCommands.Copy, (_, _) => CopySelection(), (_, e) => e.CanExecute = HasSelection));
+        CommandBindings.Add(new CommandBinding(ApplicationCommands.Paste, (_, _) => PasteClipboard(), (_, e) => e.CanExecute = true));
         Cursor = Cursors.IBeam;
         KeyboardNavigation.SetTabNavigation(this, KeyboardNavigationMode.None);
         KeyboardNavigation.SetDirectionalNavigation(this, KeyboardNavigationMode.None);

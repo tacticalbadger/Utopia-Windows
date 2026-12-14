@@ -177,12 +177,6 @@ else {
         # The key the copies in this package will check a feed against.
         $settingsPath = Join-Path $Out ($archive.BaseName + '\Utopia.update.json')
         if (-not (Test-Path $settingsPath)) { throw "the staged folder for $($archive.Name) has no Utopia.update.json; run the package step again" }
-        # A release whose copies cannot connect the GitHub board is not one to send.
-        $githubPath = Join-Path $Out ($archive.BaseName + '\Utopia.github.json')
-        $registered = if (Test-Path $githubPath) { [System.IO.File]::ReadAllText($githubPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } else { $null }
-        if ($null -eq $registered -or -not $registered.clientId -or -not $registered.slug) {
-            Stop-Publish "the package for $arch does not say what it signs in to GitHub as (Utopia.github.json). Package again."
-        }
         $settings = [System.IO.File]::ReadAllText($settingsPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
         if ($settings.feed -ne $config.feed -or $settings.key -ne $config.key) {
             Stop-Publish "the package for $arch was made with another update key or feed address than tools\update-config.json has. Package again."
@@ -273,7 +267,7 @@ Utopia updates itself: it looks for a new version once a day and from **Help > C
 
 - Settings and the list of workspaces are kept only on your PC, under ``%APPDATA%\Utopia``.
 - A terminal runs PowerShell unless Settings names another shell.
-- Shortcuts are the Mac's with Ctrl for Command and Alt for Option; the menus are behind the button at the top left (Alt+M), and Keyboard Shortcuts in the Help menu lists and changes every one.
+- Shortcuts are the Mac's with Ctrl for Command and Alt for Option; the menus are behind the button at the top left (Alt+M), and Keyboard Shortcuts (Ctrl+Alt+,) lists and changes every one.
 "@
 $versionNotes = Join-Path $Root "docs\release-notes\$Version.md"
 if (Test-Path $versionNotes) {

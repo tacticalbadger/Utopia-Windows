@@ -400,6 +400,15 @@ internal sealed partial class MainWindowController
                     (view as ScrollViewer ?? Ui.Descendant<ScrollViewer>(view))?.ScrollToEnd();
                 }
                 break;
+            case "github":
+                // Asks GitHub's API with this PC's sign-in, as the update
+                // check and Alliance do, and says how it went: "github:repos/owner/name".
+                Core.Background(() =>
+                {
+                    var (text, error) = GitHub.Api(arg);
+                    Say(text is null ? $"github {arg}: {error}" : $"github {arg}: answered, {text.Length} characters");
+                });
+                break;
             case "alliance": AllianceStep(arg); break;
             case "snapshot": Snapshot(arg); break;
             default: Say($"unknown script step {step}"); break;

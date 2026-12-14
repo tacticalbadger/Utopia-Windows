@@ -239,6 +239,21 @@ ported: see "Parity with the Mac app" for what differs and "Not verified"
 for what nobody has tried yet. Packages for ARM64 and x64 are made by
 `tools\build.ps1`, and the release is `v0.3.3` on this repository.
 
+What was run of the packages, on the ARM64 PC they were built on: both
+folders were started on a trial settings folder and passed the same
+scripted run (a workspace, a file with its colours, a command typed into
+a terminal, a search), the x64 one under Windows' emulation; it has not
+run on an x64 PC. The ARM64 installer was run silently into a folder of
+its own and uninstalled again: the files, the Start menu entry and the
+key under "Installed apps" came and went, and nothing was left. The
+app's signed-in call to GitHub's API was run against this repository
+(`github:` in `UTOPIA_RUN`). No copy has yet updated itself from a
+published release: there has only been one.
+
+The owner still has to keep a copy of the update key:
+`tools\update-key.ps1 -Export <file>`, into a password manager, then
+delete the file.
+
 Next, in the order that seems most useful: run the extension host with
 Node.js and read `host.js` for paths; run `rust-analyzer` and a debugger;
 form an alliance with the Mac; port `scripts/test-alliance.sh` as a
