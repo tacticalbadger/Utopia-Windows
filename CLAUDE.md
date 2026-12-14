@@ -204,6 +204,17 @@ so that the Mac repository can take it as it is:
   the tests use `cmd` where there is no `/bin/sh`.
 - `alliance.rs`: two tests take "connection reset" as well as "closed".
 
+And the extension host (`Resources\exthost`), changed after the 0.3.3
+release was built, so the published 0.3.3 has the Mac's files as they
+were:
+
+- `types.js`: `Uri.fsPath` on Windows is `c:\folder\file`, as VS Code
+  gives it, where the Mac's returned the URI's path (`/c:/folder/file`),
+  which no program on Windows can open. Unchanged on other systems.
+- `host.js`: globs are matched against paths written with "/"
+  (`slashed`), and a file is found to be inside a workspace folder by the
+  system's own separator.
+
 ## Not verified
 
 Checked on this PC (Windows 11 on ARM64), by scripted runs on trial
@@ -218,8 +229,12 @@ ending it, leaving). The Rust tests (72) and the .NET tests (229) pass.
 Not checked, because this PC has no Node.js, no language server and no
 second machine to hand, or because it needs a person:
 
-- **The extension host**: never run on Windows. `host.js` is the Mac's
-  file; how it treats `C:\` paths is unread.
+- **The extension host**: never run on Windows. Reading it found that
+  `Uri.fsPath` gave `/c:/...` on Windows, so in the published 0.3.3 an
+  extension that opens a file by its path will fail. That is mended on
+  `main` (see "For the Mac repository"), unrun: the mend goes out with the
+  next release, once somebody has run an extension with Node.js here. The
+  rest of the two files has been skimmed for "/" only, not read through.
 - **Language servers and the debugger**: the code is the Mac's logic, and
   no server or adapter has been run against it here.
 - **Claude Code itself in the Claude pane and as a worker's run**: a
@@ -237,7 +252,11 @@ second machine to hand, or because it needs a person:
 **0.3.3, the first Windows version (2026-12-14).** The whole Mac app is
 ported: see "Parity with the Mac app" for what differs and "Not verified"
 for what nobody has tried yet. Packages for ARM64 and x64 are made by
-`tools\build.ps1`, and the release is `v0.3.3` on this repository.
+`tools\build.ps1`, and the release is `v0.3.3` on this repository:
+**published 2026-12-14 as build 2**, from commit `7d089a5`, with the
+installer, the disc image and the archive for each processor, the feed
+and the checksums. `main` is ahead of it by the mend to the extension
+host's paths (see "For the Mac repository"); nothing else.
 
 What was run of the packages, on the ARM64 PC they were built on: both
 folders were started on a trial settings folder and passed the same
@@ -247,15 +266,26 @@ run on an x64 PC. The ARM64 installer was run silently into a folder of
 its own and uninstalled again: the files, the Start menu entry and the
 key under "Installed apps" came and went, and nothing was left. The
 app's signed-in call to GitHub's API was run against this repository
-(`github:` in `UTOPIA_RUN`). No copy has yet updated itself from a
-published release: there has only been one.
+(`github:` in `UTOPIA_RUN`).
+
+After the release was out: every file on it was compared with what was
+built (its length and its SHA-256 as GitHub gives them, and the ARM64
+installer fetched whole), and the packaged ARM64 copy was pointed at the
+published feed (`--updater-feed`, on a trial folder): the address
+answered "not found", it asked again with this PC's sign-in, took the
+feed's signature, and said it is the newest version there is. No copy has
+yet updated itself from a published release: there has only been one. The
+next release is the first that an installed copy will be offered, so
+watch that one happen (Heracles has `tools\e2e\check-update.ps1` and
+`check-published-update.ps1` to port for it).
 
 The owner still has to keep a copy of the update key:
 `tools\update-key.ps1 -Export <file>`, into a password manager, then
 delete the file.
 
 Next, in the order that seems most useful: run the extension host with
-Node.js and read `host.js` for paths; run `rust-analyzer` and a debugger;
+Node.js (its paths were mended unrun) and read the rest of `host.js`; run
+`rust-analyzer` and a debugger;
 form an alliance with the Mac; port `scripts/test-alliance.sh` as a
 PowerShell check under `tools\e2e`; a replace bar; a row for `nodePath` in
 Settings.

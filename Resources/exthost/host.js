@@ -163,21 +163,24 @@ function compiled(glob) {
   return globCache.get(glob);
 }
 
+/// A path as a glob and VS Code's API write one: with "/", on Windows too.
+function slashed(p) { return path.sep === '\\' ? p.replace(/\\/g, '/') : p; }
+
 /// Does a pattern (a glob string or a RelativePattern) match a file path?
 function matchesPattern(pattern, fsPath) {
   if (!pattern) return true;
   if (typeof pattern === 'string') {
     const re = compiled(pattern);
-    if (re.test(fsPath) || re.test(path.basename(fsPath))) return true;
+    if (re.test(slashed(fsPath)) || re.test(path.basename(fsPath))) return true;
     for (const folder of state.folders) {
       const rel = path.relative(folder.uri.fsPath, fsPath);
-      if (!rel.startsWith('..') && re.test(rel)) return true;
+      if (!rel.startsWith('..') && re.test(slashed(rel))) return true;
     }
     return false;
   }
   const base = pattern.base || (pattern.baseUri && pattern.baseUri.fsPath) || '';
   const rel = path.relative(base, fsPath);
-  return !rel.startsWith('..') && compiled(pattern.pattern).test(rel);
+  return !rel.startsWith('..') && compiled(pattern.pattern).test(slashed(rel));
 }
 
 // ------------------------------------------------------------- documents
@@ -1039,13 +1042,13 @@ function buildApi() {
     get textDocuments() { return [...state.documents.values()]; },
     getWorkspaceFolder(uri) {
       const p = uri.fsPath;
-      return state.folders.filter((f) => p === f.uri.fsPath || p.startsWith(f.uri.fsPath + '/')).sort((a, b) => b.uri.fsPath.length - a.uri.fsPath.length)[0];
+      return state.folders.filter((f) => p === f.uri.fsPath || p.startsWith(f.uri.fsPath + path.sep)).sort((a, b) => b.uri.fsPath.length - a.uri.fsPath.length)[0];
     },
     asRelativePath(pathOrUri, includeFolder) {
       const p = typeof pathOrUri === 'string' ? pathOrUri : pathOrUri.fsPath;
       for (const folder of state.folders) {
-        if (p.startsWith(folder.uri.fsPath + '/')) {
-          const rel = p.slice(folder.uri.fsPath.length + 1);
+        if (p.startsWith(folder.uri.fsPath + path.sep)) {
+          const rel = slashed(p.slice(folder.uri.fsPath.length + 1));
           return includeFolder ? `${folder.name}/${rel}` : rel;
         }
       }

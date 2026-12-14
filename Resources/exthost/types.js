@@ -76,7 +76,16 @@ class Uri {
   static joinPath(base, ...segments) { return base.with({ path: nodePath.posix.join(base.path || '/', ...segments) }); }
   static isUri(thing) { return thing instanceof Uri || (!!thing && typeof thing.scheme === 'string' && typeof thing.path === 'string' && typeof thing.with === 'function'); }
   static revive(data) { return data instanceof Uri ? data : (data ? Uri.from(data) : data); }
-  get fsPath() { return this.path; }
+  // A file's path on Windows is "/c:/folder/file", and what programs there
+  // take is "c:\folder\file", which is what VS Code gives. On every other
+  // system the two are the same.
+  get fsPath() {
+    if (process.platform !== 'win32' || this.scheme !== 'file') return this.path;
+    let p = this.path;
+    if (this.authority && p.length > 1) p = `//${this.authority}${p}`;
+    else if (/^\/[A-Za-z]:/.test(p)) p = p[1].toLowerCase() + p.slice(2);
+    return p.replace(/\//g, '\\');
+  }
   with(change) {
     return new Uri(change.scheme !== undefined ? change.scheme : this.scheme, change.authority !== undefined ? change.authority : this.authority,
       change.path !== undefined ? change.path : this.path, change.query !== undefined ? change.query : this.query,
