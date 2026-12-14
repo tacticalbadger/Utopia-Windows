@@ -1,0 +1,7 @@
+# Keep LF in the repo and on checkout; Rust and the generated bindings expect it.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.ico binary
+*.sqlite binary

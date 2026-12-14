@@ -1,0 +1,68 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <RuntimeIdentifiers>win-arm64;win-x64</RuntimeIdentifiers>
+    <SelfContained>false</SelfContained>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>Utopia</AssemblyName>
+    <RootNamespace>Utopia</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- The icon of the program file, and so of its windows and of the
+         taskbar. Drawn by tools\make-icon.ps1. Named without a condition on
+         purpose: a missing icon stops the build. -->
+    <ApplicationIcon>Icon\Utopia.ico</ApplicationIcon>
+    <!-- The core is called through pointers (Core\Core.cs), and so is the
+         pseudo-console a terminal runs in. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- WPF0001: the Fluent theme (ThemeMode) is still flagged as evaluation API. -->
+    <NoWarn>$(NoWarn);WPF0001</NoWarn>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Produced by "tools\build.ps1 core"; not in git. -->
+    <Content Include="..\runtimes\$(RuntimeIdentifier)\native\utopia_core.dll" Link="utopia_core.dll"
+             Condition="'$(RuntimeIdentifier)' != ''" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The extension host: a Node program that gives VS Code extensions the
+         "vscode" API. The Mac app's own two files, unchanged. -->
+    <Content Include="..\..\Resources\exthost\*.js" Link="exthost\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- A picture of the icon beside the program, for the installed-apps list. -->
+    <Content Include="Icon\Utopia.png" Link="Utopia.png" CopyToOutputDirectory="PreserveNewest" />
+    <Resource Include="Icon\Utopia.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The notices of what the app is built with travel with every copy.
+         The package step refuses a build without them. -->
+    <Content Include="Licenses\*.txt" Link="Licenses\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The text editor: AvalonEdit, the editing control of SharpDevelop and
+         ILSpy (MIT). It gives the text box, its undo, its line numbers and
+         its find panel; colours, problems, completion and the rest are the
+         app's own (Editor\). -->
+    <PackageReference Include="AvalonEdit" Version="6.3.1.120" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Utopia.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- No translucent backdrop behind the windows: every part of them is
+         painted in the colours of the theme in use, which is the app's own. -->
+    <RuntimeHostConfigurationOption Include="Switch.System.Windows.Appearance.DisableFluentThemeWindowBackdrop" Value="true" />
+  </ItemGroup>
+
+</Project>

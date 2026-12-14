@@ -1,0 +1,19 @@
+# Rust build output (cargo, in core\)
+core/target/
+
+# .NET build output (dotnet build, dotnet test)
+app/**/bin/
+app/**/obj/
+# Per-user project settings written by Visual Studio
+*.user
+.vs/
+
+# Written by "tools\build.ps1 core": the core's DLL, per architecture
+app/runtimes/
+
+# Written by the build, package and check scripts
+build/
+
+# Written by Explorer and Finder
+Thumbs.db
+.DS_Store

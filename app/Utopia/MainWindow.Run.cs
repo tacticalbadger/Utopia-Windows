@@ -1,0 +1,710 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Windows.Interop;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
+using Utopia.Alliance;
+using Utopia.Updates;
+
+namespace Utopia;
+
+/// <summary>
+/// Steps for a scripted run. They exist so that a build can be checked end
+/// to end without a person at the keyboard, and they are the same steps the
+/// Mac app has, with a few more for a terminal.
+/// </summary>
+internal sealed partial class MainWindowController
+{
+    /// <summary>What <c>alliance:ask</c> was answered, in the order it asked.</summary>
+    private readonly List<JsonObject> scriptReplies = [];
+    private DispatcherTimer? liveDump;
+    private DispatcherTimer? obeyed;
+
+    private static void Say(string words) => Log.Info("run: " + words);
+
+    private static double? Number(string text) =>
+        double.TryParse(text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : null;
+
+    private static int? Whole(string text) =>
+        int.TryParse(text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
+
+    /// <summary>
+    /// Runs a short script of steps after launch, from the UTOPIA_RUN
+    /// environment variable: steps are separated by ";".
+    /// </summary>
+    public void RunScript(string script, double firstDelay = 1.5)
+    {
+        var steps = new Queue<string>(script.Split(';').Select(step => step.Trim()).Where(step => step.Length > 0));
+        void Next()
+        {
+            if (steps.Count == 0) return;
+            var step = steps.Dequeue();
+            var colon = step.IndexOf(':');
+            var name = colon < 0 ? step : step[..colon];
+            var arg = colon < 0 ? "" : step[(colon + 1)..];
+            var delay = 0.7;
+            try
+            {
+                if (name == "quit")
+                {
+                    Quit();
+                    return;
+                }
+                if (name == "wait") delay = Number(arg) ?? 1;
+                else Do(step, name, arg);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                Log.Error($"run: the step {step} failed", error);
+            }
+            Ui.After(delay, Next);
+        }
+        Ui.After(firstDelay, Next);
+    }
+
+    private void Do(string step, string name, string arg)
+    {
+        var ws = Current;
+        var editor = ws?.ActiveEditor;
+        switch (name)
+        {
+            case "open": OpenPath(arg); break;
+            case "file": ws?.OpenFile(Paths.Join(ws.Path, arg)); break;
+            case "pane":
+                if (PaneKinds.Parse(arg) is { } shown) ShowPane(shown);
+                break;
+            case "theme":
+                if (ThemeManager.Shared.Catalog.FirstOrDefault(theme => theme.Id == arg || theme.Name == arg) is { } theme) ThemeManager.Shared.Select(theme);
+                else Say($"no theme named {arg}");
+                break;
+            case "colors": State.Update(settings => settings.Overrides.Enabled = arg == "on"); break;
+            case "bar": State.Update(settings => settings.WorkspaceBar = arg); break;
+            case "palette":
+                switch (arg)
+                {
+                    case "files": ShowQuickOpen(); break;
+                    case "commands": ShowCommandPalette(); break;
+                    case "themes": ShowThemePicker(); break;
+                    default: ShowWorkspaceSwitcher(); break;
+                }
+                break;
+            case "dismiss": palette.Dismiss(cancelled: true); break;
+            case "type": palette.SetQuery(arg); break;
+            case "choose":
+                // The row of the palette, from 0, as Return on it would choose.
+                Say($"palette rows: {string.Join(" | ", palette.Items.Take(8).Select(item => item.Title))}");
+                palette.Choose(Whole(arg) ?? 0);
+                break;
+            case "insert": editor?.Insert(arg.Replace("\\n", "\n")); break;
+            case "save": editor?.Save(); break;
+            case "key":
+            {
+                // A shortcut as the keyboard would give it: "key:p,ctrl" or "key:ctrl+shift+p".
+                var parts = arg.Split(',').Select(part => part.Trim()).ToList();
+                var text = arg.Contains('+') && parts.Count == 1 ? arg : string.Join("+", parts.Skip(1).Append(parts[0]));
+                var shortcut = Shortcut.Parse(text);
+                var command = shortcut is null ? null : Keymap.Shared.Commands.FirstOrDefault(candidate => candidate.Shortcut == shortcut);
+                command?.Perform();
+                Say($"key {arg} handled={(command is null ? "false" : command.Id)}");
+                break;
+            }
+            case "command":
+                // A command by its name in the keymap: "command:view.command-palette".
+                if (Keymap.Shared.Command(arg) is { } named) named.Perform();
+                else Say($"no command {arg}");
+                break;
+            case "rebind":
+            {
+                // "rebind:view.command-palette=ctrl+shift+y"; an empty right side removes it.
+                var equals = arg.IndexOf('=');
+                var id = equals < 0 ? arg : arg[..equals];
+                if (equals >= 0 && Keymap.Shared.Command(id) is not null)
+                {
+                    Keymap.Shared.Set(Shortcut.Parse(arg[(equals + 1)..]), id);
+                    Say($"{id} is now {Keymap.Shared.Command(id)?.Shortcut?.Display ?? "unbound"}");
+                }
+                else
+                {
+                    Say($"no command {id}");
+                }
+                break;
+            }
+            case "cursor":
+            {
+                // "cursor:12,5" puts the insertion point on line 12, column 5 (both from 1).
+                var at = arg.Split(',').Select(Whole).ToList();
+                if (at is [{ } line, { } column]) editor?.SetCursor(line, column);
+                break;
+            }
+            case "typechar": editor?.Type(arg); break;
+            case "logline":
+                if (editor is not null)
+                {
+                    var lines = editor.Text.Split('\n');
+                    foreach (var number in arg.Split(',').Select(Whole).OfType<int>().Where(number => number >= 1 && number <= lines.Length))
+                    {
+                        Say($"{Paths.Name(editor.FilePath)} line {number}: [{lines[number - 1].TrimEnd('\r')}]");
+                    }
+                }
+                break;
+            case "suggest": editor?.Assist.RequestCompletion(null); break;
+            case "accept": editor?.Assist.Accept(); break;
+            case "hover": editor?.Assist.ShowHover(editor.Editor.CaretOffset); break;
+            case "definition": editor?.Assist.GoTo(Feature.Definition); break;
+            case "references": editor?.Assist.FindReferences(); break;
+            case "renameto": editor?.Assist.Rename(arg); break;
+            case "format": editor?.Assist.Format(); break;
+            case "symbols": editor?.Assist.ShowSymbols(); break;
+            case "wsymbols": ShowWorkspaceSymbols(); break;
+            case "actions":
+                editor?.Assist.CodeActions(actions =>
+                {
+                    Say($"code actions: [{string.Join(", ", actions.Select(action => action.Title))}]");
+                    if (Whole(arg) is { } chosen && chosen >= 0 && chosen < actions.Count) actions[chosen].Run();
+                });
+                break;
+            case "where":
+                if (editor is not null)
+                {
+                    var (line, column) = editor.CursorPosition;
+                    Say($"at {Paths.Name(editor.FilePath)}:{line}:{column} completing={editor.Assist.IsCompleting} language={editor.Language} dirty={editor.IsDirty}");
+                }
+                else
+                {
+                    Say("no editor is active");
+                }
+                break;
+            case "problems":
+                if (ws is not null)
+                {
+                    var (errors, warnings) = ws.Intelligence.Counts;
+                    Say($"problems errors={errors} warnings={warnings} servers=[{string.Join(", ", ws.Intelligence.Running)}]");
+                    foreach (var (uri, items) in ws.Intelligence.AllDiagnostics)
+                    {
+                        foreach (var item in items.Take(6))
+                        {
+                            var message = item.Message.Length > 90 ? item.Message[..90] : item.Message;
+                            Say($"  {Paths.Name(Paths.FromUri(uri) ?? uri)}:{item.Line + 1}:{item.Character + 1} [{item.Severity}] {message}");
+                        }
+                    }
+                }
+                break;
+            case "breakpoint":
+                if (Whole(arg) is { } breakAt) editor?.ToggleBreakpoint(breakAt);
+                break;
+            case "debug":
+                if (ws is not null) DebugStep(ws, arg);
+                break;
+            case "exthost":
+                if (ws is not null)
+                {
+                    var host = ws.ExtensionHost;
+                    Say($"extension host running={host.IsRunning} commands=[{string.Join(", ", host.Commands.Select(command => command.Id))}] "
+                        + $"status=[{string.Join(", ", host.StatusItems.Values.Select(item => item.Text))}]");
+                    if (arg.StartsWith("run ", StringComparison.Ordinal)) host.Run(arg[4..]);
+                }
+                break;
+            case "output":
+                if (ws is not null)
+                {
+                    var text = ws.Intelligence.Output.Contents(arg);
+                    Say($"output[{arg}] {(text.Length > 600 ? text[^600..] : text)}");
+                }
+                break;
+            case "selectall": editor?.SelectAll(); break;
+            case "comment": editor?.ToggleComment(); break;
+            case "indent": editor?.ShiftLines(arg != "out"); break;
+            case "newline": editor?.NewLine(); break;
+            case "search":
+                if (ws is not null)
+                {
+                    ws.ShowTool(PaneKind.Search);
+                    (ws.PaneFor(PaneRef.Tool(PaneKind.Search)) as SearchPane)?.Search(arg);
+                }
+                break;
+            case "commit":
+                (ws?.PaneFor(PaneRef.Tool(PaneKind.GitGraph)) as GitGraphPane)?.Select(Whole(arg) ?? 0);
+                break;
+            case "diff": ws?.OpenDiff(PaneRef.Diff("work", arg)); break;
+            case "startclaude":
+                if (ws is not null)
+                {
+                    ws.ShowTool(PaneKind.Claude);
+                    (ws.PaneFor(PaneRef.Tool(PaneKind.Claude)) as ClaudePane)?.Start();
+                }
+                break;
+            case "newterminal": ws?.NewTerminal(); break;
+            case "termtype":
+                // Types at the prompt of the workspace's first terminal; "\n" is Return.
+                if (FirstTerminal(ws) is { } typedInto) typedInto.Type(arg.Replace("\\n", "\r"));
+                else Say("no terminal is open");
+                break;
+            case "termtext":
+                // What the workspace's first terminal shows, to a file, or to the log.
+                if (FirstTerminal(ws) is { } read)
+                {
+                    var text = read.Terminal.ScreenText;
+                    if (arg.Length > 0) WriteText(arg, text);
+                    else Say($"terminal {read.Terminal.Columns}x{read.Terminal.RowCount} running={read.IsRunning}:\n{text.TrimEnd()}");
+                }
+                else
+                {
+                    Say("no terminal is open");
+                }
+                break;
+            case "installext":
+                if (ws?.PaneFor(PaneRef.Tool(PaneKind.Extensions)) is ExtensionsPane extensions
+                    && extensions.Model.Results.FirstOrDefault(result => result.Title == arg || result.Id == arg) is { } extension)
+                {
+                    extensions.Model.Install(extension);
+                }
+                else
+                {
+                    Say($"no extension named {arg} in the results");
+                }
+                break;
+            case "click":
+            {
+                // A click delivered to the window as the system would deliver
+                // it, without touching the real pointer. x,y are from the top left.
+                var at = arg.Split(',').Select(Number).ToList();
+                if (at is [{ } x, { } y]) Click(Window, new Point(x, y));
+                break;
+            }
+            case "dragdrop":
+            {
+                // The drop half of dragging a pane: where a pane dropped at x,y
+                // (from the dock's top left) would land, and the move itself.
+                var parts = arg.Split(',');
+                if (parts.Length == 3 && PaneKinds.Parse(parts[0]) is { } kind && Number(parts[1]) is { } x && Number(parts[2]) is { } y && ws is not null)
+                {
+                    var pane = TabOf(ws, kind) ?? PaneRef.Tool(kind);
+                    DockDrag.Pane = pane;
+                    DockDrag.SourceGroupId = ws.Dock.Model.GroupContaining(pane)?.Id;
+                    DockDrag.Dock = ws.Dock;
+                    ws.Dock.BeginDrag();
+                    if (ws.Dock.DropTargetAt(new Point(x, y)) is var (target, where))
+                    {
+                        Say($"drop of {kind.RawValue()} lands on {target} in {where}");
+                        ws.Dock.PerformDrop(target);
+                    }
+                    else
+                    {
+                        Say($"no drop target at {x},{y}");
+                    }
+                    ws.Dock.EndDrag();
+                    DockDrag.Pane = null;
+                    DockDrag.Dock = null;
+                }
+                break;
+            }
+            case "dock":
+            {
+                var parts = arg.Split(',');
+                if (parts.Length == 2 && PaneKinds.Parse(parts[0]) is { } kind && ws is not null)
+                {
+                    var edge = parts[1] switch
+                    {
+                        "left" => DockEdge.Left,
+                        "top" => DockEdge.Top,
+                        "bottom" => DockEdge.Bottom,
+                        _ => DockEdge.Right,
+                    };
+                    ws.ShowTool(kind);
+                    ws.Dock.Model.DockAtRoot(edge, PaneRef.Tool(kind));
+                    ws.Dock.Rebuild();
+                    ws.DockChanged();
+                }
+                break;
+            }
+            case "split": ws?.ActiveDock.SplitActive(arg == "down" ? DockEdge.Bottom : DockEdge.Right); break;
+            case "tearoff":
+                if (ws is not null && PaneKinds.Parse(arg) is { } torn && TabOf(ws, torn) is { } tornPane)
+                {
+                    ws.MoveToNewWindow(tornPane);
+                    Say($"pane windows now {ws.Floats.Count}");
+                }
+                break;
+            case "floatdrop":
+                // Drops a pane from wherever it is onto the middle of the first pane window.
+                if (ws is not null && PaneKinds.Parse(arg) is { } dropped && TabOf(ws, dropped) is { } droppedPane
+                    && ws.Floats.FirstOrDefault() is { } floating && ws.DockHolding(droppedPane) is { } source)
+                {
+                    DockDrag.Pane = droppedPane;
+                    DockDrag.SourceGroupId = source.Model.GroupContaining(droppedPane)?.Id;
+                    DockDrag.Dock = source;
+                    ws.BeginPaneDrag();
+                    var middle = new Point(floating.Dock.ActualWidth / 2, floating.Dock.ActualHeight / 2);
+                    if (floating.Dock.DropTargetAt(middle) is var (target, _)) floating.Dock.PerformDrop(target);
+                    ws.EndPaneDrag(droppedPane, source, default, dropped: true);
+                    DockDrag.Pane = null;
+                    DockDrag.Dock = null;
+                    Say($"pane window holds [{string.Join(", ", floating.Dock.Model.AllTabs.Select(tab => tab.Kind.RawValue()))}]");
+                }
+                break;
+            case "floatcapture":
+                if (ws?.Floats.FirstOrDefault() is { } pictured) Capture(pictured.Window, arg);
+                break;
+            case "gather":
+                ws?.GatherFloats();
+                Say($"pane windows now {ws?.Floats.Count ?? -1}");
+                break;
+            case "claude": SendSelectionToClaude(); break;
+            case "switch":
+                if (Whole(arg) is { } index) SwitchToIndex(index - 1);
+                break;
+            case "close": CloseActiveTab(); break;
+            case "tree":
+                if (PaneKinds.Parse(arg) is { } listed && ws is not null && TabOf(ws, listed) is { } listedPane)
+                {
+                    // One pane's views, to any depth, with each list's row count.
+                    Tree(ws.PaneView(listedPane), 0, 14);
+                }
+                else if (ws is not null)
+                {
+                    Tree(ws.Dock, 0, 7);
+                }
+                break;
+            case "panes":
+                if (ws is not null)
+                {
+                    Say($"panes [{string.Join(", ", ws.AllTabs.Select(tab => tab.Kind.RawValue() + (tab.Kind == PaneKind.Editor ? ":" + Paths.Name(tab.Id) : "")))}] "
+                        + $"active={ws.ActiveDock.ActivePane?.Kind.RawValue() ?? "-"} workspace={ws.Name} branch={ws.Git.BranchLabel}");
+                }
+                else
+                {
+                    Say("no workspace is open");
+                }
+                break;
+            case "status": Say($"status bar: {statusBar.AllText}"); break;
+            case "capture":
+                // A picture of this window alone, exactly as it is on screen.
+                Capture(Window, arg);
+                break;
+            case "update":
+                // "update:check" looks quietly, "update:ask" as Check for Updates
+                // does, "update:install" restarts into a downloaded version.
+                switch (arg)
+                {
+                    case "check": UpdateCenter.Shared.Check(asked: false); break;
+                    case "ask": UpdateCenter.Shared.Check(asked: true); break;
+                    case "install": UpdateCenter.Shared.RestartToInstall(); break;
+                    default: Say($"update state: {UpdateCenter.Shared.StateForLog}"); break;
+                }
+                break;
+            case "scrollend":
+                // Scrolls the active pane's first scrolling area to its end.
+                if (ws?.ActiveDock.ActivePane is { } active)
+                {
+                    var view = ws.PaneView(active);
+                    (view as ScrollViewer ?? Ui.Descendant<ScrollViewer>(view))?.ScrollToEnd();
+                }
+                break;
+            case "alliance": AllianceStep(arg); break;
+            case "snapshot": Snapshot(arg); break;
+            default: Say($"unknown script step {step}"); break;
+        }
+    }
+
+    /// <summary>The first tab of a kind in a workspace, in any of its windows.</summary>
+    private static PaneRef? TabOf(WorkspaceController ws, PaneKind kind)
+    {
+        foreach (var tab in ws.AllTabs)
+        {
+            if (tab.Kind == kind) return tab;
+        }
+        return null;
+    }
+
+    private static TerminalPane? FirstTerminal(WorkspaceController? ws) =>
+        ws?.AllTabs.Where(tab => tab.Kind == PaneKind.Terminal).Select(ws.ExistingPane).OfType<TerminalPane>().FirstOrDefault();
+
+    private static void WriteText(string file, string text)
+    {
+        try
+        {
+            var full = Path.GetFullPath(file);
+            Directory.CreateDirectory(Paths.Parent(full));
+            var partial = full + ".part";
+            File.WriteAllText(partial, text);
+            File.Move(partial, full, overwrite: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Log.Error($"run: {file} could not be written", error);
+        }
+    }
+
+    private static void DebugStep(WorkspaceController ws, string arg)
+    {
+        var debugger = ws.Debugger;
+        switch (arg)
+        {
+            case "start": debugger.Start(); break;
+            case "continue": debugger.Resume(); break;
+            case "over": debugger.StepOver(); break;
+            case "in": debugger.StepIn(); break;
+            case "out": debugger.StepOut(); break;
+            case "stop": debugger.Stop(); break;
+            case "state":
+                var top = debugger.SelectedFrame >= 0 && debugger.SelectedFrame < debugger.Frames.Count ? debugger.Frames[debugger.SelectedFrame] : null;
+                var frame = top is null ? "-" : $"{top.Name} {Paths.Name(top.Path ?? "")}:{top.Line}";
+                Say($"debugger {debugger.State.ToString().ToLowerInvariant()} reason=[{debugger.StopReason}] frame={frame} frames={debugger.Frames.Count} "
+                    + $"scopes=[{string.Join(", ", debugger.Scopes.Select(scope => scope.Name))}]");
+                if (debugger.Scopes.FirstOrDefault() is { } first)
+                {
+                    debugger.ChildrenOf(first, () =>
+                        Say($"locals [{string.Join(", ", (first.Children ?? []).Take(8).Select(variable => $"{variable.Name}={variable.Value}"))}]"));
+                }
+                break;
+            default:
+                if (arg.StartsWith("eval ", StringComparison.Ordinal)) debugger.Evaluate(arg[5..]);
+                break;
+        }
+    }
+
+    /// <summary>One line for each view under a view: what it is, where, and how big.</summary>
+    private static void Tree(DependencyObject view, int depth, int limit)
+    {
+        if (depth >= limit) return;
+        var line = new string(' ', depth * 2) + view.GetType().Name;
+        if (view is FrameworkElement element)
+        {
+            line += $" {element.ActualWidth:0}x{element.ActualHeight:0} visible={(element.Visibility == Visibility.Visible ? 1 : 0)}";
+            if (System.Windows.Automation.AutomationProperties.GetAutomationId(element) is { Length: > 0 } id) line += $" id={id}";
+        }
+        if (view is RowList list) line += $" rows={list.Rows.Count}";
+        if (view is TextBlock { Text.Length: > 0 } text) line += $" \"{(text.Text.Length > 60 ? text.Text[..60] : text.Text)}\"";
+        Say(line);
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(view); index++) Tree(VisualTreeHelper.GetChild(view, index), depth + 1, limit);
+    }
+
+    // ----- A click and a picture, as the system would give them -----
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wide, IntPtr packed);
+
+    [DllImport("user32.dll")]
+    private static extern bool PrintWindow(IntPtr window, IntPtr context, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr window, IntPtr context);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleDC(IntPtr context);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleBitmap(IntPtr context, int width, int height);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr SelectObject(IntPtr context, IntPtr item);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr item);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteDC(IntPtr context);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    private static void Click(Window window, Point at)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        if (handle == IntPtr.Zero || window.Content is not Visual content) return;
+        var scale = Ui.PixelsPerDip(content);
+        var packed = (IntPtr)((((int)Math.Round(at.Y * scale) & 0xFFFF) << 16) | ((int)Math.Round(at.X * scale) & 0xFFFF));
+        const uint mouseMove = 0x0200, leftDown = 0x0201, leftUp = 0x0202;
+        PostMessageW(handle, mouseMove, IntPtr.Zero, packed);
+        PostMessageW(handle, leftDown, 1, packed);
+        PostMessageW(handle, leftUp, IntPtr.Zero, packed);
+    }
+
+    /// <summary>Writes a picture of a whole window, as the system draws it, to a PNG file.</summary>
+    private static void Capture(Window window, string path)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        if (handle == IntPtr.Zero || !GetWindowRect(handle, out var rect)) return;
+        var (width, height) = (rect.Right - rect.Left, rect.Bottom - rect.Top);
+        if (width <= 0 || height <= 0) return;
+        var screen = GetDC(IntPtr.Zero);
+        var memory = CreateCompatibleDC(screen);
+        var bitmap = CreateCompatibleBitmap(screen, width, height);
+        var before = SelectObject(memory, bitmap);
+        try
+        {
+            // 2 is PW_RENDERFULLCONTENT: what the window shows, whatever is in front of it.
+            PrintWindow(handle, memory, 2);
+            SelectObject(memory, before);
+            var source = Imaging.CreateBitmapSourceFromHBitmap(bitmap, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(source));
+            var full = Path.GetFullPath(path);
+            Directory.CreateDirectory(Paths.Parent(full));
+            using var stream = File.Create(full);
+            encoder.Save(stream);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or COMException)
+        {
+            Log.Error($"run: a picture could not be written to {path}", error);
+        }
+        finally
+        {
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
+    }
+
+    // ----- Alliance -----
+
+    private void WriteAllianceDump(string file)
+    {
+        var dump = AllianceCenter.Shared.Dump();
+        if (PaneShowing is { } showing) dump["showing"] = showing;
+        if (Current is { } ws && AlliancePrime.Shared.PaneOf(ws.Path) is { } pane) dump["pane"] = new JsonObject { ["state"] = pane.Showing.Name };
+        if (scriptReplies.Count > 0) dump["replies"] = JsonX.List(scriptReplies.Select(reply => reply.Copy()));
+        WriteText(file, dump.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    /// <summary><c>ask &lt;method&gt; &lt;parameters as JSON&gt;</c>: one request to the first worker.</summary>
+    private void AllianceAsk(string text)
+    {
+        var space = text.IndexOf(' ');
+        var method = space < 0 ? text : text[..space];
+        var parameters = JsonX.Parse(space < 0 ? "" : text[(space + 1)..].Trim()) ?? new JsonObject();
+        var place = scriptReplies.Count;
+        scriptReplies.Add(new JsonObject { ["error"] = "no answer yet" });
+        if (AllianceCenter.Shared.State.Workers.FirstOrDefault() is not { } worker || AllianceCenter.Shared.Peer(worker.Id) is not { } peer)
+        {
+            scriptReplies[place] = new JsonObject { ["error"] = "the worker is not connected" };
+            return;
+        }
+        peer.Request(method, parameters, (value, failure) =>
+        {
+            scriptReplies[place] = failure is null
+                ? new JsonObject { ["result"] = value.Copy() ?? new JsonObject() }
+                : new JsonObject { ["error"] = failure.Message };
+            Say($"alliance {method} answered {scriptReplies[place].ToJsonString()}");
+        });
+    }
+
+    /// <summary><c>alliance:&lt;what&gt; [&lt;argument&gt;]</c> in UTOPIA_RUN.</summary>
+    public void AllianceStep(string step)
+    {
+        var space = step.IndexOf(' ');
+        var what = space < 0 ? step : step[..space];
+        var argument = space < 0 ? "" : step[(space + 1)..].Trim();
+        var alliance = AllianceCenter.Shared;
+        var prime = AlliancePrime.Shared;
+        var ws = Current;
+        switch (what)
+        {
+            case "accept": alliance.SetAccepting(argument == "on"); break;
+            case "add": alliance.AddWorker(argument); break;
+            case "allow": alliance.Answer(true); break;
+            case "refuse": alliance.Answer(false); break;
+            case "leave": alliance.Leave(); break;
+            case "dump": WriteAllianceDump(argument); break;
+            case "live":
+                // Keeps the file up to date, for a check that reads it as it goes.
+                liveDump?.Stop();
+                liveDump = Ui.Every(0.25, () => WriteAllianceDump(argument));
+                break;
+            case "ask": AllianceAsk(argument); break;
+            case "counterpart":
+                // "counterpart <folder on the worker>", for the current workspace and the first worker.
+                if (ws is null || alliance.State.Workers.FirstOrDefault() is not { } worker) return;
+                prime.RemoteWorkspaces(worker.Id, (offered, _) =>
+                {
+                    if ((offered ?? []).FirstOrDefault(remote => remote.Path == argument) is not { } remote)
+                    {
+                        Say($"the worker does not list {argument}");
+                        return;
+                    }
+                    prime.SetCounterpart(ws.Path, worker.Id, remote, problem =>
+                    {
+                        if (problem is not null) Say($"no counterpart: {problem}");
+                    });
+                });
+                break;
+            case "byitself":
+                if (ws is not null) prime.SetByItself(argument == "on", ws.Path);
+                break;
+            case "open":
+                // Shows the pane and presses its button.
+                if (ws is null) return;
+                ws.ShowTool(PaneKind.RemoteClaude);
+                if (prime.PaneOf(ws.Path) is { } shown) prime.Open(ws.Path, null, shown);
+                break;
+            case "type":
+                // "\r" is Return.
+                if (ws is not null) prime.PaneOf(ws.Path)?.Typed(System.Text.Encoding.UTF8.GetBytes(argument.Replace("\\r", "\r")));
+                break;
+            case "text":
+                // What the pane has been given to draw.
+                try
+                {
+                    File.WriteAllBytes(argument, ws is not null && prime.PaneOf(ws.Path) is { } fedPane ? [.. fedPane.Fed] : []);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    Log.Error($"run: {argument} could not be written", error);
+                }
+                break;
+            case "end":
+                if (ws is not null) prime.End(ws.Path);
+                break;
+            case "check": prime.CheckNow(); break;
+            case "stopall": AllianceWorker.Shared.EndAll(); break;
+            case "savelayout": SaveLayoutAsDefault(); break;
+            case "start":
+                if (ws is not null) prime.StartRun(ws.Path);
+                break;
+            case "obey":
+            {
+                // Does the steps that are added to a file, a line each, as they
+                // are added, so a check can decide what comes next as it goes.
+                var done = 0;
+                obeyed?.Stop();
+                obeyed = Ui.Every(0.2, () =>
+                {
+                    string text;
+                    try
+                    {
+                        using var stream = new FileStream(argument, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        using var reader = new StreamReader(stream);
+                        text = reader.ReadToEnd();
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        return;
+                    }
+                    // A line counts once it is complete.
+                    var lines = text.Split('\n');
+                    foreach (var raw in lines.Take(lines.Length - 1).Skip(done).ToList())
+                    {
+                        done++;
+                        var line = raw.TrimEnd('\r');
+                        if (line.StartsWith("alliance:", StringComparison.Ordinal)) AllianceStep(line["alliance:".Length..]);
+                        else if (line.Length > 0) RunScript(line, firstDelay: 0);
+                    }
+                });
+                break;
+            }
+            default: Say($"unknown alliance step {step}"); break;
+        }
+    }
+}
