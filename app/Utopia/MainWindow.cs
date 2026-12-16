@@ -108,6 +108,10 @@ internal sealed partial class MainWindowController
             Shutdown();
         };
 
+        palette.Refocus = () =>
+        {
+            if (Current is { } ws && ws.ActiveDock.ActivePane is { } active) ws.FocusPane(active);
+        };
         // Commands that extensions add are offered in the command palette.
         CommandSources.Add(() =>
         {
@@ -784,7 +788,9 @@ internal sealed partial class MainWindowController
         if (Current is not { } ws) return;
         ws.GatherFloats();
         var model = ws.Dock.Model;
-        var keep = model.AllTabs.Where(tab => tab.Kind is PaneKind.Editor or PaneKind.Diff).ToList();
+        // Files stay open, and so do the pages and diffs of extensions, which are tabs like them.
+        var keep = model.AllTabs.Where(tab => tab.Kind is PaneKind.Editor or PaneKind.Diff
+            or PaneKind.Webview or PaneKind.ExtensionView or PaneKind.ExtensionDiff).ToList();
         // Terminals already running are reused instead of starting new ones.
         var terminals = model.AllTabs.Where(tab => tab.Kind == PaneKind.Terminal).ToList();
         model.Root = DockLayout.Standard(ws.IsRepo);

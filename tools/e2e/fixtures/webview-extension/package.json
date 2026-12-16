@@ -1,0 +1,36 @@
+{
+  "name": "webview-fixture",
+  "displayName": "Webview Fixture",
+  "publisher": "utopia-checks",
+  "version": "1.0.0",
+  "engines": { "vscode": "^1.80.0" },
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished", "onWebviewPanel:fixturePanel"],
+  "contributes": {
+    "commands": [
+      { "command": "fixture.open", "title": "Open Fixture" },
+      { "command": "fixture.diff", "title": "Show a Diff", "category": "Fixture" },
+      { "command": "fixture.closeDiff", "title": "Close the Diff", "category": "Fixture", "enablement": "fixture.diffOpen" },
+      { "command": "fixture.hidden", "title": "Never in the Palette" }
+    ],
+    "menus": {
+      "editor/title": [
+        { "command": "fixture.open", "when": "!config.fixture.quiet", "group": "navigation" },
+        { "command": "fixture.closeDiff", "when": "resourceScheme == fixture-new", "group": "navigation" }
+      ],
+      "commandPalette": [
+        { "command": "fixture.hidden", "when": "false" },
+        { "command": "fixture.diff", "when": "shellExecutionSupported && !virtualWorkspace && !inDebugMode" }
+      ]
+    },
+    "configuration": { "properties": { "fixture.quiet": { "type": "boolean", "default": false } } },
+    "viewsContainers": { "activitybar": [{ "id": "fixture-bar", "title": "Fixture", "icon": "page.svg" }] },
+    "views": {
+      "fixture-bar": [
+        { "type": "webview", "id": "fixtureView", "name": "Side View" },
+        { "type": "webview", "id": "fixtureOff", "name": "Switched Off", "when": "fixture.never" },
+        { "id": "fixtureTree", "name": "A Tree" }
+      ]
+    }
+  }
+}

@@ -114,6 +114,8 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags
 ; elsewhere on this PC goes by as well.
 Type: filesandordirs; Name: "{app}"
 Type: filesandordirs; Name: "{localappdata}\{#AppName}\updates\staged"
+; What the web view kept for the pages extensions draw. It is a cache, and large.
+Type: filesandordirs; Name: "{localappdata}\{#AppName}\webview"
 Type: files; Name: "{localappdata}\{#AppName}\updates\download.part"
 Type: dirifempty; Name: "{localappdata}\{#AppName}\uninstall"
 

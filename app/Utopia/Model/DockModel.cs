@@ -7,6 +7,9 @@ internal enum PaneKind
     Explorer, Search, SourceControl, GitGraph, Terminal, Claude, Editor, Diff, Settings, Extensions,
     Keys, Problems, Output, Debug,
     Alliance, RemoteClaude,
+    // What an extension shows: a page in a tab, one of its side bar views (by
+    // the view's id), and a diff between documents of its own.
+    Webview, ExtensionView, ExtensionDiff,
 }
 
 internal static class PaneKinds
@@ -59,6 +62,8 @@ internal readonly record struct PaneRef(PaneKind Kind, string Id)
         PaneKind.Debug => "Debug",
         PaneKind.Alliance => "Alliance",
         PaneKind.RemoteClaude => "Claude on the Worker",
+        PaneKind.Webview or PaneKind.ExtensionView => "Extension",
+        PaneKind.ExtensionDiff => "Diff",
         _ => Id,
     };
 
@@ -82,6 +87,8 @@ internal readonly record struct PaneRef(PaneKind Kind, string Id)
         PaneKind.Debug => Icons.Bug,
         PaneKind.Alliance => Icons.Link,
         PaneKind.RemoteClaude => Icons.Sparkle,
+        PaneKind.Webview or PaneKind.ExtensionView => Icons.Puzzle,
+        PaneKind.ExtensionDiff => Icons.Diff,
         _ => Icons.Document,
     };
 }

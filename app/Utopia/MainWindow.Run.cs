@@ -265,8 +265,7 @@ internal sealed partial class MainWindowController
                 break;
             case "click":
             {
-                // A click delivered to the window as the system would deliver
-                // it, without touching the real pointer. x,y are from the top left.
+                // A click in the window, x,y from its top left: see Click.
                 var at = arg.Split(',').Select(Number).ToList();
                 if (at is [{ } x, { } y]) Click(Window, new Point(x, y));
                 break;
@@ -298,6 +297,28 @@ internal sealed partial class MainWindowController
                 }
                 break;
             }
+            case "draghover":
+                // A drag under way, as it looks: "draghover:terminal,700,200" holds a pane over a place, and "draghover" lets go of it.
+                if (ws is not null)
+                {
+                    var parts = arg.Split(',');
+                    if (parts.Length == 3 && PaneKinds.Parse(parts[0]) is { } held && TabOf(ws, held) is { } heldPane
+                        && Number(parts[1]) is { } overX && Number(parts[2]) is { } overY)
+                    {
+                        DockDrag.Pane = heldPane;
+                        DockDrag.SourceGroupId = ws.Dock.Model.GroupContaining(heldPane)?.Id;
+                        DockDrag.Dock = ws.Dock;
+                        ws.BeginPaneDrag();
+                        Say($"held over {ws.Dock.Hover(new Point(overX, overY))}");
+                    }
+                    else
+                    {
+                        foreach (var dock in ws.Docks) dock.EndDrag();
+                        DockDrag.Pane = null;
+                        DockDrag.Dock = null;
+                    }
+                }
+                break;
             case "dock":
             {
                 var parts = arg.Split(',');
@@ -340,6 +361,22 @@ internal sealed partial class MainWindowController
                     DockDrag.Pane = null;
                     DockDrag.Dock = null;
                     Say($"pane window holds [{string.Join(", ", floating.Dock.Model.AllTabs.Select(tab => tab.Kind.RawValue()))}]");
+                }
+                break;
+            case "floatback":
+                // Drags a pane from its pane window onto the middle of the main one, as the pointer would.
+                if (ws is not null && PaneKinds.Parse(arg) is { } returning && TabOf(ws, returning) is { } returningPane
+                    && ws.DockHolding(returningPane) is { } from && !ReferenceEquals(from, ws.Dock))
+                {
+                    DockDrag.Pane = returningPane;
+                    DockDrag.SourceGroupId = from.Model.GroupContaining(returningPane)?.Id;
+                    DockDrag.Dock = from;
+                    ws.BeginPaneDrag();
+                    if (ws.Dock.DropTargetAt(new Point(ws.Dock.ActualWidth / 2, ws.Dock.ActualHeight / 3)) is var (target, _)) ws.Dock.PerformDrop(target);
+                    ws.EndPaneDrag(returningPane, from, default, dropped: true);
+                    DockDrag.Pane = null;
+                    DockDrag.Dock = null;
+                    Say($"pane windows now {ws.Floats.Count}, drawing over panes: {Overlays.Any}");
                 }
                 break;
             case "floatcapture":
@@ -409,6 +446,33 @@ internal sealed partial class MainWindowController
                     Say(text is null ? $"github {arg}: {error}" : $"github {arg}: answered, {text.Length} characters");
                 });
                 break;
+            case "frame":
+            {
+                // "frame:x,y,w,h" moves and sizes the window, from the top left of the screen.
+                var at = arg.Split(',').Select(Number).ToList();
+                if (at is [{ } x, { } y, { } w, { } h])
+                {
+                    if (Window.WindowState == WindowState.Maximized) Window.WindowState = WindowState.Normal;
+                    (Window.Left, Window.Top, Window.Width, Window.Height) = (x, y, w, h);
+                }
+                break;
+            }
+            case "minimize": Window.WindowState = WindowState.Minimized; break;
+            case "restore": Window.WindowState = WindowState.Normal; break;
+            case "zoom": Window.WindowState = Window.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized; break;
+            case "fullscreen": ToggleFullScreen(); break;
+            case "chrome":
+            {
+                // Where the bars and the dock are, to check that they fit the window.
+                var dock = dockHolder.TranslatePoint(new Point(0, 0), root).Y;
+                Say($"chrome[{arg}] window={Window.ActualHeight:0} inside={root.ActualHeight:0} bar={topBar.ActualHeight:0} "
+                    + $"dock={dock:0}+{dockHolder.ActualHeight:0} status={statusBar.TranslatePoint(new Point(0, 0), root).Y:0}+{statusBar.ActualHeight:0}");
+                break;
+            }
+            case "extension":
+                if (ws is not null) ExtensionStep(ws, arg);
+                break;
+            case "rightclick": RightClickStep(arg); break;
             case "alliance": AllianceStep(arg); break;
             case "snapshot": Snapshot(arg); break;
             default: Say($"unknown script step {step}"); break;
@@ -490,8 +554,21 @@ internal sealed partial class MainWindowController
 
     // ----- A click and a picture, as the system would give them -----
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
     [DllImport("user32.dll")]
-    private static extern bool PostMessageW(IntPtr window, uint message, IntPtr wide, IntPtr packed);
+    private static extern bool GetCursorPos(out NativePoint point);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint flags, int x, int y, uint data, nuint extra);
 
     [DllImport("user32.dll")]
     private static extern bool PrintWindow(IntPtr window, IntPtr context, uint flags);
@@ -529,16 +606,114 @@ internal sealed partial class MainWindowController
         public int Bottom;
     }
 
-    private static void Click(Window window, Point at)
+    /// <summary>
+    /// Clicks with the real pointer, and puts it back where it was. WPF takes
+    /// no notice of a click while the pointer is elsewhere. Nothing is clicked
+    /// when another window is in front at that place.
+    /// </summary>
+    private static void Click(Window window, Point at, bool right = false)
     {
-        var handle = new WindowInteropHelper(window).Handle;
-        if (handle == IntPtr.Zero || window.Content is not Visual content) return;
-        var scale = Ui.PixelsPerDip(content);
-        var packed = (IntPtr)((((int)Math.Round(at.Y * scale) & 0xFFFF) << 16) | ((int)Math.Round(at.X * scale) & 0xFFFF));
-        const uint mouseMove = 0x0200, leftDown = 0x0201, leftUp = 0x0202;
-        PostMessageW(handle, mouseMove, IntPtr.Zero, packed);
-        PostMessageW(handle, leftDown, 1, packed);
-        PostMessageW(handle, leftUp, IntPtr.Zero, packed);
+        if (window.Content is not Visual content || PresentationSource.FromVisual(content) is null) return;
+        var screen = content.PointToScreen(at);
+        if (!TabDrag.IsOver(window, screen))
+        {
+            Say($"another window is in front at {at.X:0},{at.Y:0}; nothing was clicked");
+            return;
+        }
+        GetCursorPos(out var before);
+        SetCursorPos((int)Math.Round(screen.X), (int)Math.Round(screen.Y));
+        const uint leftDown = 0x0002, leftUp = 0x0004, rightDown = 0x0008, rightUp = 0x0010;
+        mouse_event(right ? rightDown : leftDown, 0, 0, 0, 0);
+        mouse_event(right ? rightUp : leftUp, 0, 0, 0, 0);
+        Ui.After(0.3, () => SetCursorPos(before.X, before.Y));
+    }
+
+    // ----- Extensions -----
+
+    /// <summary>
+    /// Steps about extensions: <c>extension:menu</c> logs what is offered,
+    /// <c>extension:page &lt;script&gt;</c> runs a script in the page in use, or
+    /// in the first one on screen, and logs its result (<c>@file</c> reads the script from a file),
+    /// <c>extension:state</c> logs the panes, <c>extension:close</c> closes the
+    /// pane in use, <c>extension:restart</c> restarts the extensions,
+    /// <c>extension:borrow &lt;id&gt;</c> switches on one of VS Code's, and
+    /// <c>extension:open &lt;id&gt;</c> opens what one is for.
+    /// </summary>
+    private static void ExtensionStep(WorkspaceController ws, string arg)
+    {
+        var views = ws.ExtensionHost.Views;
+        var space = arg.IndexOf(' ');
+        var what = space < 0 ? arg : arg[..space];
+        var rest = space < 0 ? "" : arg[(space + 1)..];
+        switch (what)
+        {
+            case "menu":
+                foreach (var menu in views.Menus)
+                {
+                    Say($"menu {menu.Name}: open=[{string.Join(", ", menu.Openers.Select(item => item.Title))}] "
+                        + $"views=[{string.Join(", ", menu.Views.Select(item => item.Title))}] commands={menu.Commands.Count}");
+                }
+                break;
+            case "page":
+                // The page in use, or else the first on screen.
+                var onScreen = ws.Webviews.Where(pane => pane.IsOnScreen).OrderBy(pane => pane.Ref != ws.ActiveDock.ActivePane).ToList();
+                if (onScreen is not [{ } page, ..] || rest.Length == 0)
+                {
+                    Say("page: none on screen");
+                    break;
+                }
+                page.Evaluate(rest.StartsWith('@') ? File.ReadAllText(rest[1..]) : rest, result => Say($"page[{page.Title}] {result}"));
+                break;
+            case "close":
+                if (ws.ActiveDock.ActivePane is { } active) ws.RequestClose([active]);
+                break;
+            case "restart": ws.ExtensionHost.Restart(); break;
+            case "borrow": ExtensionCatalog.SetBorrowed(rest, on: true); break;
+            case "open": Say($"open {rest}: {views.Open(rest)}"); break;
+            case "state":
+                Say("state " + string.Join(" ", ws.Docks.SelectMany(dock => dock.Model.Groups).Select(group =>
+                    "[" + string.Join(", ", group.Tabs.Select((tab, index) => $"{tab.Kind.RawValue()}{(index == group.Active ? "*" : "")}={ws.PaneTitle(tab)}")) + "]")));
+                break;
+            default: Say($"unknown extension step {arg}"); break;
+        }
+    }
+
+    private static string Titles(ItemCollection items) =>
+        string.Join(" | ", items.OfType<MenuItem>().Select(item =>
+            item.Items.Count == 0 ? $"{item.Header}" : $"{item.Header} > [{Titles(item.Items)}]"));
+
+    /// <summary>
+    /// "rightclick:x,y" or "rightclick:x,y,Extensions>Open Fixture": a right
+    /// click, x,y from the top left of the window. The menu that opens is
+    /// logged and closed, and the item named, if any, is chosen.
+    /// </summary>
+    private void RightClickStep(string arg)
+    {
+        var parts = arg.Split(',', 3);
+        if (parts.Length < 2 || Number(parts[0]) is not { } x || Number(parts[1]) is not { } y) return;
+        var wanted = parts.Length == 3 ? parts[2].Split('>') : [];
+        ExtensionViews.Latest = null;
+        Click(Window, new Point(x, y), right: true);
+        Ui.After(0.45, () =>
+        {
+            if (ExtensionViews.Latest is not { IsOpen: true } menu)
+            {
+                Say($"no menu at {parts[0]},{parts[1]}");
+                return;
+            }
+            Say($"menu at {parts[0]},{parts[1]}: {Titles(menu.Items)}");
+            MenuItem? found = null;
+            var list = menu.Items;
+            foreach (var title in wanted)
+            {
+                found = list.OfType<MenuItem>().FirstOrDefault(item => $"{item.Header}" == title);
+                if (found is null) break;
+                list = found.Items;
+            }
+            if (wanted.Length > 0 && found is null) Say($"the menu has no {string.Join(">", wanted)}");
+            menu.IsOpen = false;
+            found?.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        });
     }
 
     /// <summary>Writes a picture of a whole window, as the system draws it, to a PNG file.</summary>

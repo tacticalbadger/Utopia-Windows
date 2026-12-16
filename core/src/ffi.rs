@@ -41,6 +41,7 @@ pub fn dispatch(method: &str, a: &Value) -> CallResult {
         "theme.catalog" => crate::theme::catalog(a),
         "theme.load" => crate::theme::load(a),
         "vsix.install" => crate::vsix::install(a),
+        "vsix.repair" => crate::vsix::repair(a),
         "rpc.start" => crate::rpc::start(a),
         "rpc.connect" => crate::rpc::connect(a),
         "rpc.send" => crate::rpc::send(a),

@@ -527,6 +527,8 @@ internal sealed class TerminalView : Grid
     {
         base.OnMouseRightButtonUp(e);
         if (Emulator.MouseMode != 0 && !Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)) return;
+        // With Ctrl, the pane's menu, as a right-click gives in every other pane.
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) return;
         // As in Windows' own console: with something selected a right-click copies it, otherwise it pastes.
         if (HasSelection) CopySelection(); else PasteClipboard();
         e.Handled = true;

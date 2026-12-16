@@ -257,7 +257,7 @@ Pick the files for your PC below: **win-x64** for most PCs, **win-arm64** for Wi
 
 This build is **not code-signed**. If Windows shows "Windows protected your PC", choose **More info**, then **Run anyway**. The .NET runtime is inside; nothing else needs installing. Requires Windows 10 version 2004 or newer, or Windows 11.
 
-Git is needed for everything Utopia does with a repository, Claude Code for the Claude pane, and Node.js only for VS Code extensions that run code.
+Git is needed for everything Utopia does with a repository, Claude Code for the Claude pane, and Node.js only for VS Code extensions that run code. The pages extensions draw need Microsoft Edge WebView2, which is part of Windows 11 and of most copies of Windows 10.
 
 ## Updates
 

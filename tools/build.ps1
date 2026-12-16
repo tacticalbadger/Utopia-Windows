@@ -376,11 +376,17 @@ function New-Package {
             -p:DebugType=none -p:DebugSymbols=false -o $stage --nologo -v minimal
     }
     # ICSharpCode.AvalonEdit.dll is the text editor, and its authors': their
-    # notice is Licenses\AvalonEdit.txt, which goes with every copy. The two
-    # files under exthost are the program that runs VS Code extensions.
-    foreach ($needed in 'Utopia.exe', 'Utopia.dll', 'utopia_core.dll', 'ICSharpCode.AvalonEdit.dll', 'Utopia.png', 'Licenses\AvalonEdit.txt', 'exthost\host.js', 'exthost\types.js') {
+    # notice is Licenses\AvalonEdit.txt, which goes with every copy. So does
+    # WebView2's, whose files are the way to the engine that draws the pages
+    # of extensions. The files under exthost are the program that runs VS
+    # Code extensions.
+    foreach ($needed in 'Utopia.exe', 'Utopia.dll', 'utopia_core.dll', 'ICSharpCode.AvalonEdit.dll', 'Utopia.png', 'Licenses\AvalonEdit.txt',
+        'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.Wpf.dll', 'WebView2Loader.dll', 'Licenses\WebView2.txt',
+        'exthost\host.js', 'exthost\types.js', 'exthost\views.js', 'exthost\when.js') {
         if (-not (Test-Path (Join-Path $stage $needed))) { throw "the package is missing $needed" }
     }
+    $loader = Get-PeArchitecture (Join-Path $stage 'WebView2Loader.dll')
+    if ($loader -ne $Arch) { throw "the package for $Arch holds a WebView2Loader.dll for $loader" }
     # Where updates come from and the key they are checked against, beside
     # the program. A copy without this file never looks for updates, which
     # is how a build made any other way than this stays out of it.

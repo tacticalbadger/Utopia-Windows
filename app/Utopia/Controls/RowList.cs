@@ -299,7 +299,9 @@ internal sealed class RowList : Border
             var index = RowAt(e.GetPosition(this));
             if (index >= 0 && !list.rows[index].Header) list.Select(index, reveal: false);
             var menu = list.MenuProvider(index >= 0 ? list.rows[index] : null);
+            // With no menu of the row's own, the pane's is shown: see DockGroupView.
             if (menu is null) return;
+            Ui.Ancestor<DockGroupView>(this)?.AddExtensionItems(menu);
             menu.PlacementTarget = this;
             menu.Placement = PlacementMode.MousePoint;
             menu.IsOpen = true;

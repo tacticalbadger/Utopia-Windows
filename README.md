@@ -3,8 +3,8 @@
 A code editor for Windows, written in C# (the app, WPF on .NET 10) and Rust
 (the core). It is the Windows edition of the Mac app
 ([ProjectUtopia](https://github.com/tacticalbadger/ProjectUtopia)) and
-carries the Mac app's version number: Utopia 0.3.3 for Windows does what
-Utopia 0.3.3 for the Mac does. The core is the Mac's own, built for Windows.
+carries the Mac app's version number: Utopia 0.3.4 for Windows does what
+Utopia 0.3.4 for the Mac does. The core is the Mac's own, built for Windows.
 
 ![The app's icon](app/Utopia/Icon/Utopia.png)
 
@@ -24,7 +24,9 @@ What makes it different from the editors it borrows from:
   directly, and runs VS Code extensions in an extension host of its own
   (which needs Node.js). The Extensions pane installs them from the Open VSX
   registry, and can switch on, one at a time, the extensions of a VS Code
-  installed on the same PC.
+  installed on the same PC. The web pages an extension draws, such as Claude
+  Code's chat, open as panes: right-click in any pane and choose
+  **Extensions**.
 - **Code intelligence built in.** Utopia speaks the Language Server Protocol
   and starts the servers already on your PC (`rust-analyzer`, `clangd`,
   `gopls`, `pyright` and others).
@@ -57,10 +59,13 @@ The app is not code-signed: if Windows shows "Windows protected your PC",
 choose **More info**, then **Run anyway**. It needs Windows 10 version 2004
 or newer, or Windows 11. Git is needed for everything it does with a
 repository, Claude Code for the Claude pane, and Node.js for extensions
-that run code.
+that run code. The pages of extensions are drawn by Microsoft Edge WebView2,
+which is part of Windows 11 and of most copies of Windows 10; a pane that
+needs it says so where it is missing.
 
 Settings and the list of workspaces are kept under `%APPDATA%\Utopia`, the
-log and what is known about updates under `%LOCALAPPDATA%\Utopia`.
+log, what is known about updates and what the web view keeps for the pages
+of extensions under `%LOCALAPPDATA%\Utopia`.
 
 ## Updates
 
@@ -76,6 +81,25 @@ the GitHub API with the sign-in the PC already has: the GitHub CLI's
 (`gh auth token`) or Git's (Git Credential Manager). It never asks for a
 password itself, and says so when it finds no sign-in.
 
+## Extensions
+
+Themes, language features, linters, formatters, debug adapters and tasks
+work, and so do the web pages an extension draws. Right-click in any pane and
+choose **Extensions**: the menu lists what each extension opens, its side bar
+views and its other commands. A page opens in the group you clicked, is an
+ordinary pane from then on, and is there again after a restart if its
+extension can restore it. The Extensions pane has an **Open** button for the
+same thing. Diffs an extension proposes open as panes too.
+
+A page can read only the files its extension allows it, and opens links in
+your browser.
+
+Custom editors, tree views in the side bar, notebooks and the test explorer
+do not appear. Such calls are accepted and ignored, so an extension that also
+has language features still gives you those. The Output pane's "Extensions"
+channel lists any part of the API an extension asked for that Utopia does not
+have.
+
 ## Differences from the Mac app
 
 - **Keys.** The Mac's Command is Ctrl, Option is Alt and Control+Command is
@@ -88,6 +112,9 @@ password itself, and says so when it finds no sign-in.
   shell named in Settings.
 - **Alliance tells you things in the status bar**, and flashes the taskbar
   button when the app is not in front. The Mac uses system notifications.
+- **A right-click in a terminal** copies or pastes, as in Windows' own
+  console. With Ctrl it opens the pane's menu, which every other pane opens
+  without.
 - **Find and Replace** in a file replaces every match after asking; the Mac
   has a replace bar.
 
@@ -140,8 +167,9 @@ The version is in `VERSION`; the build number is the commit count.
 | `core\` | The Rust core, as in the Mac repository, with the few changes Windows needed |
 | `app\Utopia\` | The app: `MainWindow.cs` (the window), `Workspace.cs`, `Dock\` (panes), `Panes\`, `Editor\`, `Terminal\`, `Code\` (language servers), `Debug\`, `Extensions\`, `Alliance\`, `Updates\` |
 | `app\Utopia.Tests\` | The .NET tests |
-| `Resources\exthost\` | The extension host, a Node program: the Mac's own two files |
+| `Resources\exthost\` | The extension host, a Node program: the Mac's own files, with the few changes Windows needed |
 | `tools\` | Build, package, key and release scripts, and the installer's script |
+| `tools\e2e\` | Checks that run the real thing: `test-exthost.js` (the extension host, without the app) and `test-panes.ps1` (the window, the panes' menus, and what extensions show) |
 | `docs\release-notes\` | What each version's update window says |
 
 ## Checking a build without a person at the keyboard
@@ -157,4 +185,5 @@ form an alliance on one PC (`UTOPIA_ALLIANCE_PORT` gives them a port).
 ## Licence
 
 Proprietary: see `LICENSE`. AvalonEdit, the text editing control, is its
-authors' under the MIT License (`app\Utopia\Licenses\AvalonEdit.txt`).
+authors' under the MIT License (`app\Utopia\Licenses\AvalonEdit.txt`), and
+the WebView2 SDK is Microsoft's (`app\Utopia\Licenses\WebView2.txt`).

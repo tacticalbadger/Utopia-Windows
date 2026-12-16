@@ -205,7 +205,10 @@ internal sealed class WorkspaceController : IDockHost
         }
     }
 
-    /// <summary>Files deleted since the layout was saved are not reopened.</summary>
+    /// <summary>
+    /// Files deleted since the layout was saved are not reopened, nor are
+    /// diffs between documents that an extension held.
+    /// </summary>
     private static void Prune(DockNode node)
     {
         if (node.IsSplit)
@@ -219,7 +222,7 @@ internal sealed class WorkspaceController : IDockHost
             {
                 if (node.Tabs[i].Kind == PaneKind.Editor) node.Tabs[i] = PaneRef.Editor(Paths.Canonical(node.Tabs[i].Id));
             }
-            node.Tabs.RemoveAll(tab => tab.Kind == PaneKind.Editor && !File.Exists(tab.Id));
+            node.Tabs.RemoveAll(tab => tab.Kind == PaneKind.ExtensionDiff || (tab.Kind == PaneKind.Editor && !File.Exists(tab.Id)));
             node.Active = Math.Min(node.Active, Math.Max(0, node.Tabs.Count - 1));
         }
     }
@@ -243,7 +246,7 @@ internal sealed class WorkspaceController : IDockHost
             {
                 switch (tab.Kind)
                 {
-                    case PaneKind.Editor or PaneKind.Diff: break;
+                    case PaneKind.Editor or PaneKind.Diff or PaneKind.Webview or PaneKind.ExtensionDiff: break;
                     case PaneKind.Terminal: kept.Add(PaneRef.NewTerminal()); break;
                     case PaneKind.GitGraph or PaneKind.SourceControl:
                         if (isRepo) kept.Add(tab);
@@ -379,7 +382,7 @@ internal sealed class WorkspaceController : IDockHost
         {
             model.DockAtRoot(DockEdge.Right, pane);
         }
-        else if (pane.Kind == PaneKind.RemoteClaude)
+        else if (pane.Kind is PaneKind.RemoteClaude or PaneKind.ExtensionView)
         {
             // Beside the Claude that runs here, when that is in the layout.
             if (model.Groups.FirstOrDefault(g => g.Tabs.Any(tab => tab.Kind == PaneKind.Claude)) is { } claude) model.Add(pane, claude);
@@ -562,6 +565,8 @@ internal sealed class WorkspaceController : IDockHost
 
     public List<EditorPane> Editors => [.. panes.Values.OfType<EditorPane>()];
 
+    public List<WebviewPane> Webviews => [.. panes.Values.OfType<WebviewPane>()];
+
     public Pane PaneFor(PaneRef pane)
     {
         if (panes.TryGetValue(pane, out var existing)) return existing;
@@ -670,6 +675,7 @@ internal sealed class WorkspaceController : IDockHost
         Dock.ApplyTheme();
         foreach (var floating in Floats) floating.ApplyTheme();
         foreach (var pane in panes.Values.ToList()) pane.ApplyTheme();
+        if (extensionsStarted) ExtensionHost.ThemeChanged();
     }
 
     public void SettingsChanged()
@@ -686,6 +692,8 @@ internal sealed class WorkspaceController : IDockHost
         foreach (var dock in Docks) dock.RefreshTabs();
         foreach (var floating in Floats) floating.UpdateTitle();
         Window?.WorkspaceUpdated(this);
+        // Extensions know a tab by its title and its unsaved mark.
+        if (extensionsStarted) ExtensionHost.Views.Refresh();
     }
 
     // ----- IDockHost -----
@@ -695,6 +703,8 @@ internal sealed class WorkspaceController : IDockHost
     public string PaneTitle(PaneRef pane) => panes.GetValueOrDefault(pane)?.Title ?? pane.DefaultTitle;
 
     public bool PaneIsDirty(PaneRef pane) => panes.GetValueOrDefault(pane)?.IsDirty ?? false;
+
+    public ImageSource? PaneIcon(PaneRef pane) => (panes.GetValueOrDefault(pane) as WebviewPane)?.Icon;
 
     public void PaneDidShow(PaneRef pane)
     {
@@ -735,7 +745,18 @@ internal sealed class WorkspaceController : IDockHost
         Window?.WorkspaceUpdated(this);
     }
 
-    public void DockChanged() => Window?.LayoutChanged(this);
+    public void DockChanged()
+    {
+        Window?.LayoutChanged(this);
+        if (extensionsStarted) ExtensionHost.Views.Refresh();
+    }
+
+    public void GroupUsed()
+    {
+        if (extensionsStarted) ExtensionHost.Views.Refresh();
+    }
+
+    public void AddExtensionItems(ContextMenu menu, DockView dock, DockNode group) => ExtensionHost.Views.AddItems(menu, dock, group);
 
     public void BeginPaneDrag()
     {
@@ -745,6 +766,8 @@ internal sealed class WorkspaceController : IDockHost
     public void EndPaneDrag(PaneRef pane, DockView source, Point screenPoint, bool dropped)
     {
         foreach (var dock in Docks) dock.EndDrag();
+        // The window the pane came from has closed if it held nothing else, and is no longer among them.
+        source.EndDrag();
         if (dropped) return;
         // Let go outside every window of the app: the pane becomes a window.
         if (TabDrag.OverAWindow(screenPoint)) return;

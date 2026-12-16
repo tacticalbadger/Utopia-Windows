@@ -152,7 +152,29 @@ internal static class Make
     }
 
     /// <summary>A line of words in a menu that is not a command.</summary>
-    public static MenuItem Heading(string title) => new() { Header = title, IsEnabled = false };
+    public static MenuItem Heading(string title) => new() { Header = title.Replace("_", "__"), IsEnabled = false };
+
+    /// <summary>An item that opens a menu of its own.</summary>
+    public static MenuItem Submenu(string title) => new() { Header = title.Replace("_", "__") };
+
+    /// <summary>
+    /// The menu of a box of text: cut, copy and the rest, with what extensions
+    /// offer below them. It is made afresh each time it opens.
+    /// </summary>
+    public static void TextMenu(FrameworkElement field, IInputElement target, bool editable)
+    {
+        MenuItem Standard(string title, RoutedUICommand command) => new() { Header = title, Command = command, CommandTarget = target };
+        field.ContextMenu = new ContextMenu();
+        field.ContextMenuOpening += (_, _) =>
+        {
+            var menu = editable
+                ? Menu(Standard("Cut", ApplicationCommands.Cut), Standard("Copy", ApplicationCommands.Copy), Standard("Paste", ApplicationCommands.Paste))
+                : Menu(Standard("Copy", ApplicationCommands.Copy));
+            menu.Items.Add(Standard("Select All", ApplicationCommands.SelectAll));
+            Ui.Ancestor<DockGroupView>(field)?.AddExtensionItems(menu);
+            field.ContextMenu = menu;
+        };
+    }
 
     public static ContextMenu Menu(params object?[] items)
     {

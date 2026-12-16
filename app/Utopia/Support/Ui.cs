@@ -96,14 +96,15 @@ internal static class Ui
     /// <summary>The nearest ancestor of a kind, the element itself included.</summary>
     public static T? Ancestor<T>(DependencyObject? from) where T : DependencyObject
     {
-        for (var current = from; current is not null; current = Parent(current))
+        for (var current = from; current is not null; current = ParentOf(current))
         {
             if (current is T found) return found;
         }
         return null;
     }
 
-    private static DependencyObject? Parent(DependencyObject child)
+    /// <summary>What an element is in: on screen, or failing that in the tree it was built as.</summary>
+    public static DependencyObject? ParentOf(DependencyObject child)
     {
         if (child is Visual or System.Windows.Media.Media3D.Visual3D)
         {
@@ -169,12 +170,40 @@ internal static class Notices
     public static event Action? ExtensionsChanged;
     public static event Action? UpdateChanged;
     public static event Action? AllianceChanged;
+    /// <summary>What a workspace's extensions offer to open changed.</summary>
+    public static event Action<WorkspaceController>? ExtensionMenusChanged;
 
     public static void PostThemeChanged() => ThemeChanged?.Invoke();
     public static void PostSettingsChanged() => SettingsChanged?.Invoke();
     public static void PostExtensionsChanged() => ExtensionsChanged?.Invoke();
     public static void PostUpdateChanged() => UpdateChanged?.Invoke();
     public static void PostAllianceChanged() => AllianceChanged?.Invoke();
+    public static void PostExtensionMenusChanged(WorkspaceController workspace) => ExtensionMenusChanged?.Invoke(workspace);
+}
+
+/// <summary>
+/// Whether the app is drawing something over its panes: where a dragged pane
+/// would land, or a palette. A web page is a window of its own inside the
+/// app's, which nothing the app draws can cover, so pages listen for this
+/// and stand aside meanwhile.
+/// </summary>
+internal static class Overlays
+{
+    private static int open;
+
+    public static bool Any => open > 0;
+
+    public static event Action? Changed;
+
+    public static void Begin()
+    {
+        if (++open == 1) Changed?.Invoke();
+    }
+
+    public static void End()
+    {
+        if (open > 0 && --open == 0) Changed?.Invoke();
+    }
 }
 
 /// <summary>Names for what the checks of the real window, and screen readers, find things by.</summary>

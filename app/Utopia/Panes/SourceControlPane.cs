@@ -51,6 +51,7 @@ internal sealed class SourceControlPane : Pane
             Commit();
             e.Handled = true;
         };
+        Make.TextMenu(message, message, editable: true);
         DockPanel.SetDock(message, Dock.Top);
         commitButton = Make.Button("Commit", Commit);
         commitButton.Margin = new Thickness(10, 0, 10, 8);

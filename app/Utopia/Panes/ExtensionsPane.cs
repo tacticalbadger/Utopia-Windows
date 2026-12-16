@@ -30,15 +30,34 @@ internal sealed class ExtensionsModel
     public HashSet<string> Busy { get; } = [];
     public Dictionary<string, InstalledExtension> Installed { get; } = [];
     public bool ShowBorrowable;
+    /// <summary>The extensions that have something of their own to open, by id.</summary>
+    public HashSet<string> Openable { get; private set; } = [];
+    private readonly WorkspaceController workspace;
     private int generation;
 
     /// <summary>Something the view shows has changed.</summary>
     public event Action? Changed;
 
-    public ExtensionsModel()
+    public ExtensionsModel(WorkspaceController workspace)
     {
+        this.workspace = workspace;
+        Notices.ExtensionMenusChanged += ReadMenus;
+        ReadMenus(workspace);
         Search();
     }
+
+    public void Dispose() => Notices.ExtensionMenusChanged -= ReadMenus;
+
+    private void ReadMenus(WorkspaceController changed)
+    {
+        if (!ReferenceEquals(changed, workspace)) return;
+        var now = workspace.ExtensionHost.Views.Menus.Where(menu => menu.HasPages).Select(menu => menu.Id).ToHashSet();
+        if (now.SetEquals(Openable)) return;
+        Openable = now;
+        Changed?.Invoke();
+    }
+
+    public void Open(string id) => workspace.ExtensionHost.Views.Open(id);
 
     /// <summary>Whether the programs extensions need are there, in a sentence.</summary>
     public static string RuntimeNote =>
@@ -212,6 +231,19 @@ internal sealed class ExtensionsView : ScrollViewer
         return box;
     }
 
+    /// <summary>The button that opens what an extension has to show, when it has something.</summary>
+    private void AddOpen(DockPanel row, InstalledCode ext)
+    {
+        if (!model.Openable.Contains(ext.Id)) return;
+        var open = Make.Button("Open", () => model.Open(ext.Id));
+        open.MinHeight = 22;
+        open.FontSize = 11.5;
+        open.Margin = new Thickness(6, 0, 6, 0);
+        System.Windows.Automation.AutomationProperties.SetName(open, $"Open {ext.Name}");
+        DockPanel.SetDock(open, Dock.Right);
+        row.Children.Add(open);
+    }
+
     private void Rebuild()
     {
         if (building) return;
@@ -224,7 +256,7 @@ internal sealed class ExtensionsView : ScrollViewer
             Background = T.B(K.Bg);
             var top = new StackPanel { Margin = new Thickness(16) };
             top.Children.Add(Make.Label("Extensions", 15, FontWeights.SemiBold));
-            var about = Make.Label("From the Open VSX registry of VS Code extensions. Themes, language support, linters, formatters and debuggers work. What an extension draws itself — its own side views and web pages — does not appear in Utopia.", 12, color: K.Muted, wrap: true);
+            var about = Make.Label("From the Open VSX registry of VS Code extensions. To open one that has pages of its own, such as a chat, press Open beside it here, or right-click in any pane and choose Extensions.", 12, color: K.Muted, wrap: true);
             about.Margin = new Thickness(0, 10, 0, 0);
             top.Children.Add(about);
             var runtime = Make.Label(ExtensionsModel.RuntimeNote, 11.5, color: K.Muted, wrap: true);
@@ -245,6 +277,7 @@ internal sealed class ExtensionsView : ScrollViewer
                     remove.FontSize = 11.5;
                     DockPanel.SetDock(remove, Dock.Right);
                     row.Children.Add(remove);
+                    AddOpen(row, held);
                     row.Children.Add(Switch(ext.IsEnabled, on => ExtensionCatalog.SetEnabled(held.Id, on), ext.Name));
                     var name = Make.Label(ext.Name, 12.5, FontWeights.Medium);
                     name.Margin = new Thickness(0, 0, 8, 0);
@@ -281,6 +314,7 @@ internal sealed class ExtensionsView : ScrollViewer
                     {
                         var held = ext;
                         var row = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
+                        AddOpen(row, held);
                         row.Children.Add(Switch(ext.IsEnabled, on => ExtensionCatalog.SetBorrowed(held.Id, on), ext.Name));
                         var name = Make.Label(ext.Name, 12.5, FontWeights.Medium);
                         name.Margin = new Thickness(0, 0, 8, 0);
@@ -433,13 +467,16 @@ internal sealed class ExtensionsView : ScrollViewer
 
 internal sealed class ExtensionsPane : Pane
 {
-    public ExtensionsModel Model { get; } = new();
+    public ExtensionsModel Model { get; }
     private readonly ExtensionsView view;
 
     public ExtensionsPane(WorkspaceController workspace, PaneRef pane) : base(workspace, pane)
     {
+        Model = new ExtensionsModel(workspace);
         view = new ExtensionsView(Model);
     }
+
+    public override void Dispose() => Model.Dispose();
 
     public override FrameworkElement View => view;
 }

@@ -42,6 +42,12 @@ internal static class AppPaths
     /// <summary>What the app keeps about updates: when it last looked, and what it has downloaded.</summary>
     public static string UpdatesDirectory => Path.Combine(Trial ?? Local, "updates");
 
+    /// <summary>
+    /// What the web view keeps for the pages extensions draw. It is large, and
+    /// about this PC, so it does not roam; a trial run's is in its own folder.
+    /// </summary>
+    public static string WebviewDirectory => Path.Combine(Trial ?? Local, "webview");
+
     /// <summary>The user's own folder, which "~" stands for in what is shown.</summary>
     public static string Home { get; } = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 

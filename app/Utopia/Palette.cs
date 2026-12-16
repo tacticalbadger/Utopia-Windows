@@ -39,6 +39,8 @@ internal sealed class PaletteController
     private int searchStamp;
     private Action? onCancel;
     private IInputElement? previousFocus;
+    /// <summary>Gives the keyboard to the pane in use, when it was with nothing that can be given it back.</summary>
+    public Action? Refocus;
     private bool settingText;
 
     public bool IsVisible => backdrop is not null;
@@ -104,6 +106,7 @@ internal sealed class PaletteController
         back.Children.Add(box);
         host.Children.Add(back);
         backdrop = back;
+        Overlays.Begin();
         var theme = T.C;
         box.Background = theme[K.SidebarBg].Mixed(theme[K.Fg], 0.04).Brush();
         box.BorderBrush = theme.B(K.Border);
@@ -144,6 +147,8 @@ internal sealed class PaletteController
         backdrop = null;
         (back.Parent as Panel)?.Children.Remove(back);
         back.Children.Clear();
+        // Before the keyboard goes back to where it was: that may be a page.
+        Overlays.End();
         provider = null;
         search = null;
         searchStamp++;
@@ -151,9 +156,12 @@ internal sealed class PaletteController
         var cancel = onCancel;
         onCancel = null;
         if (cancelled) cancel?.Invoke();
-        if (previousFocus is UIElement { IsVisible: true } previous && (Keyboard.FocusedElement is null || ReferenceEquals(Keyboard.FocusedElement, field)))
+        if (Keyboard.FocusedElement is null || ReferenceEquals(Keyboard.FocusedElement, field))
         {
-            previous.Focus();
+            // A web page is a window of its own, and while the keyboard is in
+            // it WPF knows of no element that has it: its pane takes it back.
+            if (previousFocus is UIElement { IsVisible: true } previous and not System.Windows.Interop.HwndHost) previous.Focus();
+            else Refocus?.Invoke();
         }
         previousFocus = null;
     }

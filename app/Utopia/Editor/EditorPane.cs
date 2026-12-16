@@ -1026,7 +1026,7 @@ internal sealed class EditorPane : Pane
     private ContextMenu ContextItems()
     {
         var hasSelection = Editor.SelectionLength > 0;
-        return Make.Menu(
+        var menu = Make.Menu(
             Make.Item(hasSelection ? "Send Selection to Claude" : "Mention File in Claude", () => Workspace.SendToClaude(ClaudeReference)),
             Make.Item("Toggle Comment", ToggleComment),
             Make.Item("Reveal in File Explorer", () => Shell32.Reveal(FilePath)),
@@ -1041,6 +1041,8 @@ internal sealed class EditorPane : Pane
             new MenuItem { Header = "Copy", Command = ApplicationCommands.Copy, CommandTarget = Editor.TextArea },
             new MenuItem { Header = "Paste", Command = ApplicationCommands.Paste, CommandTarget = Editor.TextArea },
             new MenuItem { Header = "Select All", Command = ApplicationCommands.SelectAll, CommandTarget = Editor.TextArea });
+        Ui.Ancestor<DockGroupView>(Editor)?.AddExtensionItems(menu);
+        return menu;
     }
 
     // ----- Find -----
@@ -1200,6 +1202,7 @@ internal static class DiffView
         editor.TextArea.SelectionCornerRadius = 0;
         editor.TextArea.SelectionBorder = null;
         SearchPanel.Install(editor.TextArea);
+        Utopia.Make.TextMenu(editor, editor.TextArea, editable: false);
         Style(editor);
         return editor;
     }

@@ -182,11 +182,17 @@ internal interface IDockHost
     FrameworkElement PaneView(PaneRef pane);
     string PaneTitle(PaneRef pane);
     bool PaneIsDirty(PaneRef pane);
+    /// <summary>A picture of the pane's own for its tab, in place of the symbol for its kind.</summary>
+    ImageSource? PaneIcon(PaneRef pane);
     void PaneDidShow(PaneRef pane);
     void FocusPane(PaneRef pane);
     void RequestClose(IReadOnlyList<PaneRef> panes);
     void DockChanged();
     void AddTabMenuItems(PaneRef pane, ContextMenu menu);
+    /// <summary>Adds what extensions offer to open, to a menu that was opened in a group.</summary>
+    void AddExtensionItems(ContextMenu menu, DockView dock, DockNode group);
+    /// <summary>The user clicked in one of a dock's groups.</summary>
+    void GroupUsed();
     /// <summary>A pane drag is starting: every dock of the workspace shows where it could land.</summary>
     void BeginPaneDrag();
     /// <summary>The drag ended at a point on screen; <paramref name="dropped"/> says whether a dock took the pane.</summary>
@@ -331,6 +337,16 @@ internal sealed class DockView : Grid
         Host?.DockChanged();
     }
 
+    /// <summary>Opens a pane in a new group to the right of another.</summary>
+    public void OpenBeside(PaneRef pane, DockNode group, bool focus)
+    {
+        Model.Split(group.Id, DockEdge.Right, pane);
+        if (focus) ActiveGroupId = Model.GroupContaining(pane)?.Id;
+        Rebuild();
+        if (focus) Host?.FocusPane(pane);
+        Host?.DockChanged();
+    }
+
     /// <summary>Removes a pane from the layout. The host disposes of the pane itself.</summary>
     public void Remove(PaneRef pane)
     {
@@ -384,6 +400,7 @@ internal sealed class DockView : Grid
         overlay = new DockDropOverlay();
         Panel.SetZIndex(overlay, 100);
         Children.Add(overlay);
+        Overlays.Begin();
     }
 
     public void EndDrag()
@@ -391,6 +408,7 @@ internal sealed class DockView : Grid
         if (overlay is null) return;
         Children.Remove(overlay);
         overlay = null;
+        Overlays.End();
     }
 
     /// <summary>Shows where the dragged pane would land if it were let go at a point, or nothing.</summary>
@@ -572,6 +590,17 @@ internal sealed class DockGroupView : Grid
         Children.Add(TabBar);
         TabBar.Rebuild();
         ApplyTheme();
+        // The menu for a right-click where the pane has no menu of its own.
+        content.ContextMenu = new ContextMenu();
+        content.ContextMenuOpening += (_, e) =>
+        {
+            // The word of a menu about to open goes on up from the view it is for.
+            for (var at = e.OriginalSource as DependencyObject; at is not null && !ReferenceEquals(at, content); at = Ui.ParentOf(at))
+            {
+                if (at is FrameworkElement { ContextMenu: not null }) return;
+            }
+            content.ContextMenu = MakeMenu();
+        };
         Notices.ThemeChanged += ApplyTheme;
         Unloaded += (_, _) => Notices.ThemeChanged -= ApplyTheme;
         Loaded += (_, _) =>
@@ -584,9 +613,30 @@ internal sealed class DockGroupView : Grid
     // A click anywhere in the group tells the dock which of its groups the user is working in.
     protected override void OnPreviewMouseDown(MouseButtonEventArgs e)
     {
-        Dock.NoteClick(this);
+        NoteUse();
         base.OnPreviewMouseDown(e);
     }
+
+    /// <summary>The user is working in this group.</summary>
+    internal void NoteUse()
+    {
+        Dock.NoteClick(this);
+        Dock.Host?.GroupUsed();
+    }
+
+    /// <summary>What every pane offers: to split the group, and what extensions have to open.</summary>
+    internal ContextMenu MakeMenu()
+    {
+        Dock.ActiveGroupId = Node.Id;
+        var many = Node.Tabs.Count > 1;
+        var menu = Make.Menu(
+            Make.Item("Split Right", () => Dock.SplitActive(DockEdge.Right), enabled: many),
+            Make.Item("Split Down", () => Dock.SplitActive(DockEdge.Bottom), enabled: many));
+        AddExtensionItems(menu);
+        return menu;
+    }
+
+    internal void AddExtensionItems(ContextMenu menu) => Dock.Host?.AddExtensionItems(menu, Dock, Node);
 
     public void ApplyTheme()
     {
@@ -779,13 +829,9 @@ internal sealed class DockTabBar : Panel
     {
         var node = Node;
         var dock = Dock;
-        dock.ActiveGroupId = node.Id;
-        var many = node.Tabs.Count > 1;
-        var menu = Make.Menu(
-            Make.Item("Split Right", () => dock.SplitActive(DockEdge.Right), enabled: many),
-            Make.Item("Split Down", () => dock.SplitActive(DockEdge.Bottom), enabled: many),
-            null,
-            Make.Item("Close All Tabs in Group", () => Close([.. node.Tabs]), enabled: node.Tabs.Count > 0));
+        var menu = groupView.MakeMenu();
+        menu.Items.Add(new Separator());
+        menu.Items.Add(Make.Item("Close All Tabs in Group", () => Close([.. node.Tabs]), enabled: node.Tabs.Count > 0));
         if (node.Tabs.Count == 0) menu.Items.Add(Make.Item("Close Empty Group", () => dock.CloseGroup(node)));
         if (fromButton) Make.PopUp(menu, menuButton); else Make.PopUpAtMouse(menu, this);
     }
@@ -805,6 +851,7 @@ internal sealed class DockTabBar : Panel
             Make.Item("Split Down", () => dock.SplitActive(DockEdge.Bottom), enabled: many),
             Make.Item("Move to New Window", () => dock.Host?.MoveToNewWindow(pane)));
         dock.Host?.AddTabMenuItems(pane, menu);
+        groupView.AddExtensionItems(menu);
         Make.PopUpAtMouse(menu, over);
     }
 }
@@ -877,9 +924,18 @@ internal sealed class TabButton : FrameworkElement
         var iconOnly = bounds.Width < 62;
         var showsClose = !iconOnly && (hovering || IsActive || IsDirty);
         double x = 10;
-        var icon = Ui.Icon(Pane.Symbol, 12, (Pane.Kind == PaneKind.Claude ? theme[K.Accent] : color).Brush(), this);
-        if (iconOnly) x = Math.Round((bounds.Width - icon.Width) / 2);
-        dc.DrawText(icon, new Point(x + (iconOnly ? 0 : (15 - icon.Width) / 2), (bounds.Height - icon.Height) / 2));
+        if (bar.GroupView.Dock.Host?.PaneIcon(Pane) is { } own)
+        {
+            const double side = 13;
+            if (iconOnly) x = Math.Round((bounds.Width - side) / 2);
+            dc.DrawImage(own, new Rect(x + (iconOnly ? 0 : 1), Math.Round((bounds.Height - side) / 2), side, side));
+        }
+        else
+        {
+            var icon = Ui.Icon(Pane.Symbol, 12, (Pane.Kind == PaneKind.Claude ? theme[K.Accent] : color).Brush(), this);
+            if (iconOnly) x = Math.Round((bounds.Width - icon.Width) / 2);
+            dc.DrawText(icon, new Point(x + (iconOnly ? 0 : (15 - icon.Width) / 2), (bounds.Height - icon.Height) / 2));
+        }
         x += 15 + 6;
         if (iconOnly)
         {
@@ -1088,6 +1144,9 @@ internal static class TabDrag
         DockDrag.Dock = null;
         host = null;
     }
+
+    /// <summary>Whether a window is the one in front at a point on screen.</summary>
+    public static bool IsOver(Window window, Point screen) => TopWindowAt(screen) == new WindowInteropHelper(window).Handle;
 
     /// <summary>Whether a point on screen is over any visible window of the app.</summary>
     public static bool OverAWindow(Point screen)

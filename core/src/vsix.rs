@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
+/// Left in an extension's folder to say that its programs can be run.
+const UNPACKED: &str = ".utopia-unpacked";
+
 const MAX_TOTAL_BYTES: u64 = 400 * 1024 * 1024;
 
 /// A path from inside the archive, kept only if it stays inside the target.
@@ -28,6 +31,52 @@ fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
         .collect()
+}
+
+/// Lets a file be run. Nothing else is taken from the permissions an archive gives.
+#[cfg(unix)]
+fn make_runnable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn make_runnable(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Whether a file is a program, from how it starts: a script's `#!`, or a Mac
+/// executable (a Mac library is not one).
+fn is_program(path: &Path) -> bool {
+    let mut head = [0u8; 16];
+    let Ok(mut file) = File::open(path) else { return false };
+    let n = std::io::Read::read(&mut file, &mut head).unwrap_or(0);
+    head[..n].starts_with(b"#!")
+        || (n == 16 && head[..4] == 0xfeed_facfu32.to_le_bytes() && head[12..] == 2u32.to_le_bytes())
+}
+
+/// `{path}` → puts right an extension that was unpacked before its programs
+/// were left runnable, and returns how many there were. It looks only once.
+pub fn repair(a: &Value) -> CallResult {
+    let root = Path::new(arg_str(a, "path")?);
+    if root.join(UNPACKED).exists() {
+        return Ok(json!(0));
+    }
+    let mut repaired = 0;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() && is_program(&entry.path()) {
+                make_runnable(&entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?;
+                repaired += 1;
+            }
+        }
+    }
+    std::fs::write(root.join(UNPACKED), "").map_err(|e| e.to_string())?;
+    Ok(json!(repaired))
 }
 
 /// `{vsix, dest}` → unpacks into `dest/<publisher>.<name>-<version>` and
@@ -91,7 +140,11 @@ pub fn install(a: &Value) -> CallResult {
         }
         let mut file = File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+        if entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0) {
+            make_runnable(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+        }
     }
+    std::fs::write(target.join(UNPACKED), "").map_err(|e| e.to_string())?;
 
     let count = |pointer: &str| manifest.pointer(pointer).and_then(Value::as_array).map_or(0, Vec::len);
     Ok(json!({
@@ -153,6 +206,45 @@ mod tests {
         assert!(!dest.join("acme.glow-1.2.0/node_modules").exists());
         // Installing again replaces the folder instead of failing.
         assert!(install(&json!({"vsix": vsix.to_string_lossy(), "dest": dest.to_string_lossy()})).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_inside_stay_programs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("utopia-vsix-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vsix = dir.join("t.vsix");
+        {
+            let mut zip = zip::ZipWriter::new(File::create(&vsix).unwrap());
+            let plain = zip::write::SimpleFileOptions::default().unix_permissions(0o644);
+            zip.start_file("extension/package.json", plain).unwrap();
+            zip.write_all(br#"{ "name": "tool", "publisher": "acme", "version": "1.0.0", "main": "./main.js" }"#).unwrap();
+            zip.start_file("extension/bin/tool", plain.unix_permissions(0o4755)).unwrap();
+            zip.write_all(b"#!/bin/sh\necho hi\n").unwrap();
+            zip.finish().unwrap();
+        }
+        let dest = dir.join("ext");
+        install(&json!({"vsix": vsix.to_string_lossy(), "dest": dest.to_string_lossy()})).unwrap();
+        let target = dest.join("acme.tool-1.0.0");
+        let mode = |p: &str| std::fs::metadata(target.join(p)).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode("bin/tool"), 0o755, "it can be run, and gains nothing else the archive asked for");
+        assert_eq!(mode("package.json") & 0o111, 0);
+
+        // A copy unpacked before permissions were kept is put right, once.
+        std::fs::remove_file(target.join(UNPACKED)).unwrap();
+        std::fs::set_permissions(target.join("bin/tool"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let program = [&0xfeed_facfu32.to_le_bytes()[..], &[0; 8], &2u32.to_le_bytes()].concat();
+        let library = [&0xfeed_facfu32.to_le_bytes()[..], &[0; 8], &6u32.to_le_bytes()].concat();
+        std::fs::write(target.join("bin/program"), program).unwrap();
+        std::fs::write(target.join("bin/library.node"), library).unwrap();
+        let a = json!({"path": target.to_string_lossy()});
+        assert_eq!(repair(&a).unwrap(), json!(2));
+        assert_eq!((mode("bin/tool") & 0o111, mode("bin/program") & 0o111), (0o111, 0o111));
+        assert_eq!((mode("bin/library.node") & 0o111, mode("package.json") & 0o111), (0, 0));
+        assert_eq!(repair(&a).unwrap(), json!(0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

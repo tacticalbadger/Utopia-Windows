@@ -21,6 +21,7 @@
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
   </PropertyGroup>
 
   <ItemGroup>
@@ -31,7 +32,7 @@
 
   <ItemGroup>
     <!-- The extension host: a Node program that gives VS Code extensions the
-         "vscode" API. The Mac app's own two files, unchanged. -->
+         "vscode" API. The Mac app's own files, with what Windows needs. -->
     <Content Include="..\..\Resources\exthost\*.js" Link="exthost\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
@@ -53,6 +54,10 @@
          its find panel; colours, problems, completion and the rest are the
          app's own (Editor\). -->
     <PackageReference Include="AvalonEdit" Version="6.3.1.120" />
+    <!-- The pages extensions draw, such as Claude Code's chat: the web view
+         that is part of Windows 11 (Extensions\WebviewPane.cs). This is the
+         way to it; the engine itself is the PC's, not in the package. -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
   </ItemGroup>
 
   <ItemGroup>

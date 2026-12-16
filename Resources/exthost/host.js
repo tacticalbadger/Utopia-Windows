@@ -2,11 +2,12 @@
 // and gives them a `vscode` module that talks to Utopia over stdin/stdout
 // (JSON-RPC with Content-Length framing, as language servers use).
 //
-// What it covers is what language, linter and formatter extensions need:
-// documents, configuration, commands, diagnostics, the language-feature
-// providers, output channels, messages, status-bar items and debug-adapter
-// registration. Extension-drawn UI (webviews, tree views, notebooks) is
-// accepted and ignored, so an extension that also has such UI still loads.
+// It covers what language, linter and formatter extensions need (documents,
+// configuration, commands, diagnostics, the language-feature providers, output
+// channels, messages, status-bar items, debug-adapter registration) and, in
+// views.js, the web pages an extension draws and the diffs it shows. Tree
+// views, custom editors and notebooks are accepted and ignored, so an
+// extension that also has those still loads.
 'use strict';
 
 const fs = require('fs');
@@ -15,6 +16,7 @@ const util = require('util');
 const Module = require('module');
 const crypto = require('crypto');
 const { classes, enums, lsp } = require('./types');
+const createViews = require('./views');
 
 const {
   Disposable, EventEmitter, CancellationTokenSource, Uri, Position, Range, Selection, Location, WorkspaceEdit, TextEdit,
@@ -86,7 +88,13 @@ process.stdin.on('data', (chunk) => {
     try { receive(JSON.parse(body)); } catch (e) { log(`[wire] ${e && e.stack || e}`); }
   }
 });
-process.stdin.on('end', () => process.exit(0));
+// Utopia has quit, and its ends of the pipes are closed. Extensions still get a
+// moment to end their programs and remove what they left about.
+process.stdin.on('end', () => {
+  setTimeout(() => process.exit(0), PATIENCE + 1000);
+  handlers.shutdown();
+});
+for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
 process.on('uncaughtException', (e) => log(`[uncaught] ${e && e.stack || e}`));
 process.on('unhandledRejection', (e) => log(`[unhandled rejection] ${e && e.stack || e}`));
 
@@ -110,6 +118,9 @@ const state = {
   debugFactories: [],     // { type, factory }
   debugSessions: new Map(),
   terminals: new Map(),
+  fileSystems: new Map(),       // scheme → an extension's file system
+  contentProviders: new Map(),  // scheme → an extension's source of documents
+  themeKind: 2,
   handles: new Map(),     // things (commands, items) that cannot cross the wire
 };
 let nextHandle = 1;
@@ -131,8 +142,20 @@ for (const name of [
   'didChangeConfiguration', 'didChangeWorkspaceFolders', 'didChangeActiveTextEditor', 'didChangeVisibleTextEditors',
   'didChangeTextEditorSelection', 'didChangeTextEditorVisibleRanges', 'didChangeDiagnostics', 'didChangeExtensions',
   'didStartDebugSession', 'didTerminateDebugSession', 'didChangeActiveDebugSession', 'didReceiveDebugSessionCustomEvent',
-  'didOpenTerminal', 'didCloseTerminal', 'didChangeWindowState', 'didCreateFiles', 'didDeleteFiles', 'didRenameFiles',
+  'didOpenTerminal', 'didCloseTerminal', 'didChangeWindowState', 'didCreateFiles', 'didDeleteFiles', 'didRenameFiles', 'didChangeActiveColorTheme',
 ]) emitters[name] = new EventEmitter();
+
+/// What extensions show for themselves, and the menu that opens it.
+const views = createViews({
+  state, handlers, emitters, notify, request, log,
+  localize: (ext, text) => localize(ext, text),
+  activateByEvent: (event) => activateByEvent(event),
+  openTextDocument: (uri) => api.workspace.openTextDocument(uri),
+  currentText: (uri) => currentText(uri),
+  setting: (name) => dig(merge(state.defaults, state.config), name),
+  /// Settles once an extension that is starting has started. Nobody waits for another's.
+  started: async (id) => { const ext = state.extensions.get(id); if (ext) await ext.activating; },
+});
 
 // ----------------------------------------------------------------- globs
 
@@ -612,8 +635,12 @@ async function executeCommand(id, ...args) {
   if (!state.commands.has(id)) await activateByEvent(`onCommand:${id}`);
   const entry = state.commands.get(id);
   if (entry) return entry.fn.apply(entry.thisArg, args);
+  const own = views.builtin(id, args);
+  if (own) return own();
+  // VS Code's private commands: extensions that try one have another way when it is missing.
+  if (id.startsWith('_workbench.')) throw new Error(`command '${id}' not found`);
   switch (id) {
-    case 'setContext': state.context.set(args[0], args[1]); return undefined;
+    case 'setContext': state.context.set(args[0], args[1]); views.menuChanged(); return undefined;
     case 'vscode.open': case 'vscode.openWith':
       return request('window.showDocument', { uri: lsp.uri(args[0]) });
     case 'vscode.executeFormatDocumentProvider':
@@ -626,8 +653,10 @@ async function executeCommand(id, ...args) {
   }
 }
 
-handlers['command.execute'] = async ({ command, arguments: wireArgs, _h }) => {
+handlers['command.execute'] = async ({ command, arguments: wireArgs, fromMenu, _h }) => {
   const kept = _h ? state.handles.get(_h) : undefined;
+  // A command in an editor's menu is given the document that the menu is for.
+  if (fromMenu) { const uri = views.activeResource(); return serializable(await executeCommand(command, ...(uri ? [uri] : []))); }
   if (kept && kept.command) return serializable(await executeCommand(kept.command, ...(kept.arguments || [])));
   return serializable(await executeCommand(command, ...(wireArgs || [])));
 };
@@ -636,19 +665,6 @@ function serializable(value) {
   if (value === undefined || value === null) return null;
   try { JSON.stringify(value); return value; } catch (e) { return null; }
 }
-
-handlers['commands.list'] = () => {
-  const out = [];
-  for (const ext of state.extensions.values()) {
-    for (const c of (ext.packageJSON.contributes && ext.packageJSON.contributes.commands) || []) {
-      if (!c || !c.command) continue;
-      const title = localize(ext, typeof c.title === 'object' ? c.title.value : c.title);
-      const category = localize(ext, typeof c.category === 'object' ? c.category.value : c.category);
-      out.push({ id: c.command, title: category ? `${category}: ${title}` : title, extension: ext.id });
-    }
-  }
-  return out;
-};
 
 // ------------------------------------------------------------- extensions
 
@@ -669,6 +685,7 @@ function activationEvents(ext) {
   const contributes = pkg.contributes || {};
   for (const language of contributes.languages || []) if (language.id) events.add(`onLanguage:${language.id}`);
   for (const command of contributes.commands || []) if (command.command) events.add(`onCommand:${command.command}`);
+  for (const views of Object.values(contributes.views || {})) for (const view of Array.isArray(views) ? views : []) if (view && view.id) events.add(`onView:${view.id}`);
   for (const debuggerInfo of contributes.debuggers || []) if (debuggerInfo.type) { events.add(`onDebugResolve:${debuggerInfo.type}`); events.add(`onDebugDynamicConfigurations:${debuggerInfo.type}`); }
   return events;
 }
@@ -719,7 +736,7 @@ function createContext(ext) {
 function loadManifest(info) {
   const packageJSON = JSON.parse(fs.readFileSync(path.join(info.path, 'package.json'), 'utf8'));
   const id = `${packageJSON.publisher}.${packageJSON.name}`;
-  const ext = { id, path: info.path, packageJSON, active: false, activating: null, exports: undefined };
+  const ext = { id, path: info.path, realPath: fs.realpathSync(info.path), packageJSON, active: false, activating: null, exports: undefined };
   ext.api = {
     id, extensionUri: Uri.file(info.path), extensionPath: info.path, packageJSON, extensionKind: 1,
     get isActive() { return ext.active; },
@@ -756,7 +773,7 @@ function activate(ext, reason) {
       if (typeof entry.activate === 'function') ext.exports = await entry.activate(ext.context);
       ext.active = true;
       log(`Activated ${ext.id} (${reason}) in ${Date.now() - started} ms`);
-      notify('extension.activated', { id: ext.id });
+      views.menuChanged();
     } catch (e) {
       log(`Could not activate ${ext.id}: ${e && e.stack || e}`);
       notify('extension.failed', { id: ext.id, message: String(e && e.message || e) });
@@ -774,18 +791,41 @@ async function activateByEvent(event) {
   if (waits.length) await Promise.all(waits);
 }
 
-// `require('vscode')` from an extension gives the API below.
+// `require('vscode')` from an extension gives the API below. It is one API for
+// all of them, except where it matters which extension is asking.
 let api;
+/// A document's text as it is now, whatever was read of it before. Set with the API.
+let currentText;
 const originalLoad = Module._load;
 Module._load = function load(requested, parent, isMain) {
-  if (requested === 'vscode') return api;
+  if (requested === 'vscode') return apiFor(parent && parent.filename);
   return originalLoad.call(this, requested, parent, isMain);
 };
+
+/// Whether a file is in a folder. Windows does not tell capitals from small letters in a path.
+function inside(file, folder) {
+  const same = process.platform === 'win32' ? (p) => p.toLowerCase() : (p) => p;
+  return same(file).startsWith(same(folder + path.sep));
+}
+
+function apiFor(file) {
+  const ext = file && [...state.extensions.values()].find((e) => inside(file, e.path) || inside(file, e.realPath));
+  if (!ext) return api;
+  if (!ext.vscode) {
+    const own = {
+      createWebviewPanel: (viewType, title, show, options) => views.createWebviewPanel(ext, viewType, title, show, options),
+      registerWebviewViewProvider: (id, provider) => views.registerWebviewViewProvider(ext, id, provider),
+    };
+    const window = new Proxy(api.window, { get: (target, prop) => (Object.hasOwn(own, prop) ? own[prop] : target[prop]) });
+    ext.vscode = new Proxy(api, { get: (target, prop) => (prop === 'window' ? window : target[prop]) });
+  }
+  return ext.vscode;
+}
 
 // ------------------------------------------------------------- stand-ins
 
 /// An object that accepts any call or property, for the parts of the API
-/// (webviews, tree views, notebooks, tests…) that Utopia does not show.
+/// (tree views, notebooks, tests…) that Utopia does not show.
 function stub(name) {
   const target = function stubbed() {};
   const proxy = new Proxy(target, {
@@ -961,14 +1001,17 @@ function buildApi() {
     get activeTerminal() { return undefined; },
     activeNotebookEditor: undefined, visibleNotebookEditors: [],
     state: { focused: true, active: true },
-    activeColorTheme: { kind: 2 },
-    tabGroups: { all: [], activeTabGroup: { tabs: [], isActive: true, viewColumn: 1, activeTab: undefined }, onDidChangeTabs: noopEvent, onDidChangeTabGroups: noopEvent, close: async () => true },
+    get activeColorTheme() { return { kind: state.themeKind }; },
+    tabGroups: views.tabGroups,
+    createWebviewPanel: (viewType, title, show, options) => views.createWebviewPanel(undefined, viewType, title, show, options),
+    registerWebviewViewProvider: (id, provider) => views.registerWebviewViewProvider(undefined, id, provider),
+    registerWebviewPanelSerializer: views.registerWebviewPanelSerializer,
     onDidChangeActiveTextEditor: emitters.didChangeActiveTextEditor.event,
     onDidChangeVisibleTextEditors: emitters.didChangeVisibleTextEditors.event,
     onDidChangeTextEditorSelection: emitters.didChangeTextEditorSelection.event,
     onDidChangeTextEditorVisibleRanges: emitters.didChangeTextEditorVisibleRanges.event,
     onDidChangeTextEditorOptions: noopEvent, onDidChangeTextEditorViewColumn: noopEvent,
-    onDidChangeWindowState: emitters.didChangeWindowState.event, onDidChangeActiveColorTheme: noopEvent,
+    onDidChangeWindowState: emitters.didChangeWindowState.event, onDidChangeActiveColorTheme: emitters.didChangeActiveColorTheme.event,
     onDidOpenTerminal: emitters.didOpenTerminal.event, onDidCloseTerminal: emitters.didCloseTerminal.event,
     onDidChangeActiveTerminal: noopEvent, onDidChangeTerminalState: noopEvent, onDidChangeTerminalShellIntegration: noopEvent,
     onDidStartTerminalShellExecution: noopEvent, onDidEndTerminalShellExecution: noopEvent,
@@ -1025,7 +1068,48 @@ function buildApi() {
     return files;
   }
 
+  /// The file system an extension registered for a document's scheme, if any.
+  const virtual = (uri) => (uri.scheme === 'file' ? undefined : state.fileSystems.get(uri.scheme));
+
+  /// The text of a document that an extension supplies. Undefined when none does.
+  async function suppliedText(uri) {
+    const system = virtual(uri);
+    if (system) return Buffer.from(await system.readFile(uri)).toString('utf8');
+    const provider = state.contentProviders.get(uri.scheme);
+    if (!provider) return undefined;
+    const text = await provider.provideTextDocumentContent(uri, new CancellationTokenSource().token);
+    return text === null || text === undefined ? undefined : String(text);
+  }
+
+  async function reloadSupplied(uri) {
+    const document = state.documents.get(key(uri));
+    if (!document) return;
+    const text = await attempt('document', () => suppliedText(uri));
+    if (text !== undefined && text !== document.getText()) changeDocument(document, text, document.version + 1, false);
+  }
+
+  currentText = async (uri) => {
+    if (uri.scheme === 'file') {
+      // An editor's text if it is open in one, else the disk's.
+      const opened = await request('workspace.openDocument', { uri: uri.toString() });
+      if (opened) return opened.text;
+    } else {
+      await reloadSupplied(uri);
+    }
+    return (await api.workspace.openTextDocument(uri)).getText();
+  };
+
+  function supplier(map, scheme, provider, changes) {
+    map.set(scheme, provider);
+    const subscription = typeof changes === 'function' ? changes() : undefined;
+    return new Disposable(() => {
+      if (map.get(scheme) === provider) map.delete(scheme);
+      if (subscription && typeof subscription.dispose === 'function') subscription.dispose();
+    });
+  }
+
   const stat = async (uri) => {
+    if (virtual(uri)) return virtual(uri).stat(uri);
     try {
       const s = await fs.promises.stat(uri.fsPath);
       return { type: s.isDirectory() ? 2 : (s.isFile() ? 1 : 0), ctime: s.ctimeMs, mtime: s.mtimeMs, size: s.size };
@@ -1077,6 +1161,16 @@ function buildApi() {
       }
       const existing = state.documents.get(key(uri));
       if (existing) return existing;
+      if (uri.scheme !== 'file') {
+        const text = await suppliedText(uri);
+        if (text === undefined) throw FileSystemError.FileNotFound(uri);
+        const raced = state.documents.get(key(uri));
+        if (raced) return raced;
+        const supplied = new TextDocument(uri, 'plaintext', 1, text);
+        state.documents.set(key(uri), supplied);
+        emitters.didOpenTextDocument.fire(supplied);
+        return supplied;
+      }
       const opened = await request('workspace.openDocument', { uri: uri.toString() });
       if (!opened) throw FileSystemError.FileNotFound(uri);
       const again = state.documents.get(key(uri));
@@ -1109,19 +1203,40 @@ function buildApi() {
       state.watchers.add(watcher);
       return watcher;
     },
+    registerFileSystemProvider: (scheme, provider) => supplier(state.fileSystems, scheme, provider,
+      () => provider.onDidChangeFile && provider.onDidChangeFile((events) => { for (const e of events || []) reloadSupplied(e.uri); })),
+    registerTextDocumentContentProvider: (scheme, provider) => supplier(state.contentProviders, scheme, provider,
+      () => provider.onDidChange && provider.onDidChange((uri) => { reloadSupplied(uri); })),
     applyEdit: (edit) => request('workspace.applyEdit', { edit: lsp.workspaceEdit(edit) }).then(Boolean),
     saveAll: () => request('workspace.saveAll', {}).then(Boolean),
     save: (uri) => request('workspace.save', { uri: uri.toString() }).then((ok) => (ok ? uri : undefined)),
     fs: {
       stat,
-      readFile: async (uri) => { try { return new Uint8Array(await fs.promises.readFile(uri.fsPath)); } catch (e) { throw e.code === 'ENOENT' ? FileSystemError.FileNotFound(uri) : e; } },
-      writeFile: async (uri, content) => { await fs.promises.mkdir(path.dirname(uri.fsPath), { recursive: true }); await fs.promises.writeFile(uri.fsPath, content); },
-      readDirectory: async (uri) => (await fs.promises.readdir(uri.fsPath, { withFileTypes: true })).map((d) => [d.name, d.isDirectory() ? 2 : (d.isSymbolicLink() ? 64 : 1)]),
-      createDirectory: (uri) => fs.promises.mkdir(uri.fsPath, { recursive: true }).then(() => {}),
-      delete: (uri, options = {}) => fs.promises.rm(uri.fsPath, { recursive: !!options.recursive, force: true }),
-      rename: (from, to) => fs.promises.rename(from.fsPath, to.fsPath),
-      copy: (from, to) => fs.promises.cp(from.fsPath, to.fsPath, { recursive: true }),
-      isWritableFileSystem: (scheme) => (scheme === 'file' ? true : undefined),
+      readFile: async (uri) => {
+        if (virtual(uri)) return virtual(uri).readFile(uri);
+        try { return new Uint8Array(await fs.promises.readFile(uri.fsPath)); } catch (e) { throw e.code === 'ENOENT' ? FileSystemError.FileNotFound(uri) : e; }
+      },
+      writeFile: async (uri, content) => {
+        if (virtual(uri)) return virtual(uri).writeFile(uri, content, { create: true, overwrite: true });
+        await fs.promises.mkdir(path.dirname(uri.fsPath), { recursive: true });
+        return fs.promises.writeFile(uri.fsPath, content);
+      },
+      readDirectory: async (uri) => (virtual(uri) ? virtual(uri).readDirectory(uri)
+        : (await fs.promises.readdir(uri.fsPath, { withFileTypes: true })).map((d) => [d.name, d.isDirectory() ? 2 : (d.isSymbolicLink() ? 64 : 1)])),
+      createDirectory: async (uri) => { await (virtual(uri) ? virtual(uri).createDirectory(uri) : fs.promises.mkdir(uri.fsPath, { recursive: true })); },
+      delete: async (uri, options = {}) => (virtual(uri) ? virtual(uri).delete(uri, { recursive: !!options.recursive }) : fs.promises.rm(uri.fsPath, { recursive: !!options.recursive, force: true })),
+      rename: async (from, to, options = {}) => {
+        if (!virtual(from) && !virtual(to)) return fs.promises.rename(from.fsPath, to.fsPath);
+        if (from.scheme === to.scheme) return virtual(from).rename(from, to, { overwrite: !!options.overwrite });
+        await api.workspace.fs.copy(from, to, options);
+        return api.workspace.fs.delete(from);
+      },
+      copy: async (from, to, options = {}) => {
+        if (!virtual(from) && !virtual(to)) return fs.promises.cp(from.fsPath, to.fsPath, { recursive: true });
+        if (from.scheme === to.scheme && typeof virtual(from).copy === 'function') return virtual(from).copy(from, to, { overwrite: !!options.overwrite });
+        return api.workspace.fs.writeFile(to, await api.workspace.fs.readFile(from));
+      },
+      isWritableFileSystem: (scheme) => (scheme === 'file' || state.fileSystems.has(scheme) ? true : undefined),
     },
   });
 
@@ -1217,7 +1332,7 @@ function buildApi() {
   const env = namespace('env', {
     appName: 'Utopia', appRoot: state.env.appRoot || '', appHost: 'desktop', language: 'en', uriScheme: 'utopia',
     machineId: state.env.machineId, sessionId: crypto.randomUUID(), remoteName: undefined, uiKind: 1,
-    shell: process.env.SHELL || '/bin/zsh', isNewAppInstall: false, isTelemetryEnabled: false, logLevel: 3,
+    shell: process.env.SHELL || (process.platform === 'win32' ? process.env.ComSpec || 'cmd.exe' : '/bin/zsh'), isNewAppInstall: false, isTelemetryEnabled: false, logLevel: 3,
     onDidChangeTelemetryEnabled: noopEvent, onDidChangeLogLevel: noopEvent, onDidChangeShell: noopEvent,
     clipboard: { readText: () => request('clipboard.read', {}).then((t) => t || ''), writeText: (text) => request('clipboard.write', { text: String(text) }).then(() => {}) },
     openExternal: (uri) => request('env.openExternal', { uri: uri.toString() }).then(Boolean),
@@ -1327,18 +1442,20 @@ handlers.initialize = async (params) => {
   state.folders = (params.folders || []).map((f, index) => ({ uri: Uri.file(f.path), name: f.name, index }));
   state.config = params.configuration || {};
   state.env = params.env || {};
+  state.themeKind = params.themeKind || 2;
+  views.restoreKept(params.webviews);
   for (const info of params.extensions || []) {
     try {
       const ext = loadManifest(info);
       state.extensions.set(ext.id, ext);
     } catch (e) { log(`Could not read ${info.path}: ${e.message}`); }
   }
+  views.nameWaiting(params.webviews);
+  if (params.tabs) handlers['tabs.update']({ groups: params.tabs });
   api = buildApi();
   // Extensions that start with the editor, then those waiting for a file in the workspace.
-  const startup = [];
-  for (const ext of state.extensions.values()) {
-    if (ext.events.has('*') || ext.events.has('onStartupFinished')) startup.push(activate(ext, 'startup'));
-  }
+  for (const ext of state.extensions.values()) if (ext.events.has('*') || ext.events.has('onStartupFinished')) activate(ext, 'startup');
+  views.menuChanged();
   const contains = [...state.extensions.values()].filter((ext) => !ext.activating && [...ext.events].some((e) => e.startsWith('workspaceContains:')));
   if (contains.length) {
     request('workspace.files', {}).then((files) => {
@@ -1352,7 +1469,6 @@ handlers.initialize = async (params) => {
       }
     }).catch(() => {});
   }
-  Promise.all(startup).then(() => {});
   return { extensions: [...state.extensions.values()].map((e) => ({ id: e.id, name: localize(e, e.packageJSON.displayName) || e.packageJSON.name })) };
 };
 
@@ -1369,14 +1485,17 @@ handlers['document.open'] = async ({ uri, languageId, version, text }) => {
   emitters.didOpenTextDocument.fire(document);
 };
 
-handlers['document.change'] = ({ uri, version, text }) => {
-  const document = state.documents.get(key(uri));
-  if (!document) return;
+function changeDocument(document, text, version, dirty) {
   const whole = new Range(0, 0, document.lineCount - 1, document._lineText(document.lineCount - 1).length);
   const before = document._text.length;
   document._update(text, version);
-  document.isDirty = true;
+  document.isDirty = dirty;
   emitters.didChangeTextDocument.fire({ document, reason: undefined, contentChanges: [{ range: whole, rangeOffset: 0, rangeLength: before, text }] });
+}
+
+handlers['document.change'] = ({ uri, version, text }) => {
+  const document = state.documents.get(key(uri));
+  if (document) changeDocument(document, text, version, true);
 };
 
 handlers['document.save'] = ({ uri }) => {
@@ -1408,6 +1527,7 @@ handlers['editor.active'] = ({ uri, selections, options }) => {
     state.activeEditor = editor;
     emitters.didChangeActiveTextEditor.fire(editor);
     emitters.didChangeVisibleTextEditors.fire(editor ? [editor] : []);
+    views.menuChanged();
   } else if (editor) {
     emitters.didChangeTextEditorSelection.fire({ textEditor: editor, selections: editor.selections, kind: undefined });
   }
@@ -1416,6 +1536,13 @@ handlers['editor.active'] = ({ uri, selections, options }) => {
 handlers['configuration.change'] = ({ configuration }) => {
   state.config = configuration || {};
   emitters.didChangeConfiguration.fire({ affectsConfiguration: () => true });
+  views.menuChanged();
+};
+
+handlers['theme.changed'] = ({ kind }) => {
+  if (kind === state.themeKind) return;
+  state.themeKind = kind;
+  emitters.didChangeActiveColorTheme.fire({ kind });
 };
 
 handlers['fs.change'] = ({ paths }) => {
@@ -1501,18 +1628,27 @@ handlers['debug.event'] = ({ event, session, body }) => {
   if (event === 'started') { emitters.didStartDebugSession.fire(s); emitters.didChangeActiveDebugSession.fire(s); }
   else if (event === 'terminated') { state.debugSessions.delete(session.id); emitters.didTerminateDebugSession.fire(s); emitters.didChangeActiveDebugSession.fire(undefined); }
   else if (event === 'custom') emitters.didReceiveDebugSessionCustomEvent.fire({ session: s, event: body && body.event, body: body && body.body });
+  views.menuChanged();
 };
 
-handlers.shutdown = async () => {
-  for (const ext of state.extensions.values()) {
-    if (!ext.active) continue;
-    await attempt(`deactivate ${ext.id}`, async () => {
-      if (ext.module && typeof ext.module.deactivate === 'function') await ext.module.deactivate();
-      for (const d of (ext.context && ext.context.subscriptions) || []) { if (d && typeof d.dispose === 'function') d.dispose(); }
-    });
-  }
-  setTimeout(() => process.exit(0), 50);
-  return true;
+let ending;
+/// How long an extension may take to finish before its things are cleared away regardless.
+const PATIENCE = 2000;
+/// Lets every extension finish what it has to, once, and then ends this process.
+handlers.shutdown = () => {
+  ending = ending || (async () => {
+    views.freeze();
+    await Promise.all([...state.extensions.values()].filter((ext) => ext.active).map(async (ext) => {
+      const finished = attempt(`deactivate ${ext.id}`, () => ext.module && typeof ext.module.deactivate === 'function' && ext.module.deactivate());
+      await Promise.race([finished, new Promise((resolve) => { setTimeout(resolve, PATIENCE); })]);
+      for (const d of (ext.context && ext.context.subscriptions) || []) {
+        await attempt(`dispose ${ext.id}`, () => { if (d && typeof d.dispose === 'function') d.dispose(); });
+      }
+    }));
+    setTimeout(() => process.exit(0), 50);
+    return true;
+  })();
+  return ending;
 };
 
 notify('ready', { node: process.version });

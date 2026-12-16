@@ -269,10 +269,18 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
 
     private RpcPeer? peer;
     public bool IsRunning { get; private set; }
+    /// <summary>True once the host has read its extensions and takes requests.</summary>
+    public bool IsReady { get; private set; }
+    /// <summary>Why the host is not running, when it cannot.</summary>
+    public string? Problem { get; private set; }
+    private ExtensionViews? views;
+    /// <summary>What the extensions show, and the menu that opens it.</summary>
+    public ExtensionViews Views => views ??= new ExtensionViews(workspace, this);
     private Dictionary<string, List<(HashSet<string> Languages, HashSet<string> Triggers)>> features = [];
     private readonly Dictionary<string, int> open = [];
     public Dictionary<string, StatusItem> StatusItems { get; } = [];
-    public List<(string Id, string Title)> Commands { get; private set; } = [];
+    /// <summary>The commands that make sense now, for the command palette.</summary>
+    public List<(string Id, string Title)> Commands => [.. Views.Menus.SelectMany(menu => menu.Commands.Select(command => (command.Id, command.Title)))];
     public HashSet<string> DebugTypes { get; private set; } = [];
     private readonly Dictionary<int, PaneRef> terminals = [];
     private string lastActive = "";
@@ -287,6 +295,14 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
     public string? Start()
     {
         if (IsRunning) return null;
+        Problem = Launch();
+        // Panes that were waiting for a page say why it is not coming.
+        if (Problem is not null) Views.HostStopped();
+        return Problem;
+    }
+
+    private string? Launch()
+    {
         var extensions = ExtensionCatalog.Runnable();
         if (extensions.Count == 0) return "No extensions that run code are installed and enabled.";
         if (ExtensionCatalog.Node is not { } node)
@@ -303,15 +319,30 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
             peer = started;
             IsRunning = true;
             transport.OnStderr = text => Intelligence.Log("Extensions", text);
-            transport.OnExit = Exited;
-            started.OnNotification = (method, parameters) => Notified(method, parameters as JsonObject ?? []);
-            started.OnRequest = (method, parameters, reply) => Requested(method, parameters as JsonObject ?? [], reply);
+            // After a restart the host before this one may still be finishing; only the latest is heard.
+            bool Heeded() => IsRunning && ReferenceEquals(peer, started);
+            transport.OnExit = code =>
+            {
+                if (Heeded()) Exited(code);
+            };
+            started.OnNotification = (method, parameters) =>
+            {
+                if (Heeded()) Notified(method, parameters as JsonObject ?? []);
+            };
+            started.OnRequest = (method, parameters, reply) =>
+            {
+                if (Heeded()) Requested(method, parameters as JsonObject ?? [], reply);
+                else reply(null, new RpcFailure(-1, "The extensions are stopping"));
+            };
             Intelligence.Log("Extensions", $"Starting {extensions.Count} extension{(extensions.Count == 1 ? "" : "s")} with {node}\n");
             var storage = Path.Combine(AppPaths.SupportDirectory, "extension-storage");
             var parameters = new JsonObject
             {
                 ["folders"] = new JsonArray(new JsonObject { ["path"] = workspace.Path, ["name"] = workspace.Name }),
                 ["configuration"] = Configuration(),
+                ["themeKind"] = ThemeKind,
+                ["webviews"] = JsonX.List(Views.WaitingIds),
+                ["tabs"] = Views.OpenTabs,
                 ["extensions"] = JsonX.List(extensions.Select(ext => (JsonNode?)new JsonObject { ["path"] = ext.Path })),
                 ["env"] = new JsonObject
                 {
@@ -324,15 +355,19 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
             };
             started.Request("initialize", parameters, (_, failure) =>
             {
+                // Stopped, or started again, before it had answered.
+                if (!Heeded()) return;
                 if (failure is not null)
                 {
-                    Intelligence.Log("Extensions", $"The extension host did not start: {failure.Message}\n");
+                    Problem = $"The extension host did not start: {failure.Message}";
+                    Intelligence.Log("Extensions", Problem + "\n");
                     Stop();
                     return;
                 }
                 Intelligence.Extensions = this;
                 Intelligence.ResyncAll();
-                RefreshCommands();
+                IsReady = true;
+                Views.HostReady();
                 if (workspace.ActiveEditor is { } editor) ActiveEditorChanged(editor);
             });
             return null;
@@ -348,10 +383,14 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
     {
         if (!IsRunning) return;
         IsRunning = false;
+        IsReady = false;
         if (ReferenceEquals(Intelligence.Extensions, this)) Intelligence.Extensions = null;
         var transport = peer?.Transport;
-        peer?.Request("shutdown", null, (_, _) => transport?.Stop());
-        Ui.After(1.5, () => transport?.Stop());
+        // The host ends by itself once its extensions have finished. It is not stopped
+        // when this request fails, because cleaning up below fails every request.
+        peer?.Request("shutdown", null, (_, _) => { });
+        // Longer than host.js gives its extensions to finish.
+        Ui.After(3.5, () => transport?.Stop());
         CleanUp();
     }
 
@@ -365,6 +404,8 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
     {
         Intelligence.Log("Extensions", $"The extension host exited{(code is { } value ? $" with code {value}" : "")}.\n");
         IsRunning = false;
+        IsReady = false;
+        Problem = "The extensions stopped unexpectedly. The Output pane may say why.";
         if (ReferenceEquals(Intelligence.Extensions, this)) Intelligence.Extensions = null;
         CleanUp();
     }
@@ -375,7 +416,7 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
         features = [];
         open.Clear();
         StatusItems.Clear();
-        Commands = [];
+        Views.HostStopped();
         DebugTypes = [];
         lastActive = "";
         foreach (var owner in Intelligence.DiagnosticOwners.Where(owner => owner.StartsWith("ext:", StringComparison.Ordinal))) Intelligence.ClearDiagnostics(owner);
@@ -388,8 +429,10 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
         var s = AppState.Shared.Settings;
         var editor = new JsonObject
         {
-            ["editor"] = new JsonObject { ["tabSize"] = s.TabWidth, ["insertSpaces"] = s.InsertSpaces, ["formatOnSave"] = s.FormatOnSave, ["detectIndentation"] = false },
+            ["editor"] = new JsonObject { ["tabSize"] = s.TabWidth, ["insertSpaces"] = s.InsertSpaces, ["formatOnSave"] = s.FormatOnSave, ["detectIndentation"] = false,
+                ["fontFamily"] = s.FontName.Length == 0 ? ThemeManager.DefaultCodeFont : s.FontName, ["fontSize"] = s.FontSize, ["fontWeight"] = "normal" },
             ["files"] = new JsonObject { ["eol"] = "\n", ["encoding"] = "utf8", ["autoSave"] = "off" },
+            ["chat"] = new JsonObject { ["fontSize"] = 13, ["fontFamily"] = "default" },
         };
         return ExtensionSettings.Merge(editor, ExtensionSettings.Shared.All(workspace.Path));
     }
@@ -438,19 +481,32 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
         });
     }
 
-    private void RefreshCommands()
+    /// <summary>Word to the host from the panes its extensions fill.</summary>
+    public void NotifyHost(string method, JsonObject parameters)
     {
-        peer?.Request("commands.list", new JsonObject(), (value, _) =>
-        {
-            if (value is not JsonArray list) return;
-            Commands = [.. list.Objects().Where(entry => entry.Str("id") is not null && entry.Str("title") is not null)
-                .Select(entry => (entry.Str("id")!, entry.Str("title")!))];
-        });
+        if (IsRunning) peer?.Notify(method, parameters);
     }
 
-    public void Run(string id, JsonArray? arguments = null)
+    public void Ask(string method, JsonObject parameters, Action<JsonNode?, RpcFailure?> completion)
     {
-        peer?.Request("command.execute", new JsonObject { ["command"] = id, ["arguments"] = arguments?.DeepClone() ?? new JsonArray() }, (_, failure) =>
+        if (!IsRunning || peer is null)
+        {
+            completion(null, new RpcFailure(-1, "The extensions are not running"));
+            return;
+        }
+        peer.Request(method, parameters, completion);
+    }
+
+    /// <summary>The number VS Code gives a kind of theme: 1 is light and 2 is dark.</summary>
+    private static int ThemeKind => T.C.IsDark ? 2 : 1;
+
+    public void ThemeChanged() => NotifyHost("theme.changed", new JsonObject { ["kind"] = ThemeKind });
+
+    /// <summary>Runs an extension's command. One chosen from an editor's menu is given the document on show.</summary>
+    public void Run(string id, JsonArray? arguments = null, bool fromMenu = false)
+    {
+        var parameters = new JsonObject { ["command"] = id, ["arguments"] = arguments?.DeepClone() ?? new JsonArray(), ["fromMenu"] = fromMenu };
+        peer?.Request("command.execute", parameters, (_, failure) =>
         {
             if (failure is not null) Intelligence.Note($"{id} failed: {failure.Message}");
         });
@@ -495,6 +551,7 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
 
     private void Notified(string method, JsonObject p)
     {
+        if (Views.Notified(method, p)) return;
         switch (method)
         {
             case "providers.changed":
@@ -549,9 +606,6 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
                     Intelligence.SetProgress(progressId, string.Join(": ", new[] { p.Str("title"), p.Str("message") }.Where(part => !string.IsNullOrEmpty(part))));
                 }
                 break;
-            case "extension.activated":
-                RefreshCommands();
-                break;
             case "extension.failed":
                 Intelligence.Note($"{p.Str("id") ?? "An extension"} could not start: {p.Str("message") ?? ""}");
                 break;
@@ -594,6 +648,7 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
 
     private void Requested(string method, JsonObject p, Action<JsonNode?, RpcFailure?> reply)
     {
+        if (Views.Requested(method, p, reply)) return;
         var window = workspace.Dock.Window;
         switch (method)
         {
@@ -773,6 +828,13 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
             case "workbench.actions.view.problems" or "workbench.panel.markers.view.focus": workspace.ShowTool(PaneKind.Problems); break;
             case "workbench.action.output.toggleOutput": workspace.ShowTool(PaneKind.Output); break;
             case "workbench.view.debug" or "workbench.debug.action.focusRepl": workspace.ShowTool(PaneKind.Debug); break;
+            case "workbench.view.extensions": workspace.ShowTool(PaneKind.Extensions); break;
+            case "workbench.action.moveEditorToNewWindow":
+                if (Views.ActiveDocument is { } moved) workspace.MoveToNewWindow(moved);
+                break;
+            case "workbench.action.closeActiveEditor":
+                if (Views.ActiveDocument is { } closed) workspace.RequestClose([closed]);
+                break;
             default:
                 Intelligence.Log("Extensions", $"An extension ran the VS Code command “{id}”, which Utopia does not have.\n");
                 return false;

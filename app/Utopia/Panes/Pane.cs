@@ -49,6 +49,8 @@ internal static class PaneFactory
         PaneKind.Debug => new DebugPane(workspace, pane),
         PaneKind.Alliance => new AlliancePane(workspace, pane),
         PaneKind.RemoteClaude => new RemoteClaudePane(workspace, pane),
+        PaneKind.Webview or PaneKind.ExtensionView => new WebviewPane(workspace, pane),
+        PaneKind.ExtensionDiff => new ExtensionDiffPane(workspace, pane),
         _ => throw new ArgumentOutOfRangeException(nameof(pane)),
     };
 }

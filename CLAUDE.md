@@ -13,17 +13,17 @@ git graph, terminals, Claude Code in a pane, and Alliance (one machine
 works through another). This repository is its native Windows app: a C#
 (WPF) shell over the Rust core `utopia-core`.
 
-**The Mac app is the behavioural reference**, at its commit `9b65367`
-(its 0.3.3, 2026-12-14). Its repository is cloned beside this one
+**The Mac app is the behavioural reference**, at its commit `2ecba21`
+(its 0.3.4, 2026-12-15). Its repository is cloned beside this one
 (`..\ProjectUtopia`, https://github.com/tacticalbadger/ProjectUtopia,
 **private**). Read it; never add it as a remote here and never push to it.
 Its working tree may be behind: `git fetch origin` there, then read from
 `origin/main` (`git show origin/main:Sources/Utopia/DockView.swift`,
-`git log --oneline 9b65367..origin/main` for what is new since). When
+`git log --oneline 2ecba21..origin/main` for what is new since). When
 this file is silent, do what the Mac app does.
 
 **A Windows version carries the Mac's number**, as Heracles does: this app
-at 0.3.3 does what the Mac app does at 0.3.3, except for what "Parity with
+at 0.3.4 does what the Mac app does at 0.3.4, except for what "Parity with
 the Mac app" below lists.
 
 **One branch: `main`.** The owner asked for the first port to be committed,
@@ -71,6 +71,22 @@ Claude's calls within that, each open to change:
   page is a web view, which nothing of WPF can draw over (a pane dragged
   over a terminal could show no drop target), and its embedded Windows
   Terminal gives the app none of the bytes, which Alliance has to relay.
+- **The pages of extensions are drawn by WebView2**
+  (`app\Utopia\Extensions\WebviewPane.cs`), the engine that is part of
+  Windows 11, where the Mac uses WebKit. The app carries only the SDK that
+  reaches it (Microsoft's, BSD). A page has the Mac's origin,
+  `utopia-webview://<extension>`, as a custom scheme, and
+  `WebviewFiles.cs` decides what it may read. The script every page starts
+  with (`WebviewBridge.cs`) and the table of colours (`WebviewTheme.cs`)
+  are the Mac's text; what differs is said in comments there.
+- **A web view is a window inside the app's, which nothing of WPF can draw
+  over.** So while the app draws over its panes (`Overlays` in `Ui.cs`: a
+  palette, the target of a drag) each page shows a picture of itself and
+  stands aside. Anything new that is drawn over panes has to say so there.
+  Menus, tooltips and completion are windows of their own and need nothing.
+- **A right-click in a terminal still copies and pastes**, as Windows'
+  console does; with Ctrl it opens the pane's menu. Every other pane opens
+  that menu with a plain right-click (`DockGroupView.MakeMenu`).
 - **A terminal runs PowerShell** (`pwsh` if installed, else Windows
   PowerShell) where the Mac runs the login shell; `shell` in the settings
   names another.
@@ -135,7 +151,19 @@ tools\build.ps1 feed                    # the signed update-feed.json
 tools\publish.ps1 -DryRun               # every check, nothing sent
 tools\publish.ps1                       # the release (draft, files, publish)
 tools\make-icon.ps1                     # only after changing the icon
+node tools\e2e\test-exthost.js          # the extension host, without the app
+tools\e2e\test-panes.ps1                # the window, the panes' menus, extensions' pages
 ```
+
+The last one opens windows and moves the pointer for about two minutes.
+Extensions need Node.js, and where there is none the copy inside VS Code
+does: `ELECTRON_RUN_AS_NODE=1` and `Code.exe` in place of `node` (the panes
+check finds it by itself; a trial run needs that variable and `nodePath` in
+its `state.json`). Without the variable `Code.exe` opens VS Code.
+
+**Never right-click a terminal in a check**: it pastes the clipboard, which
+is the owner's and may be a command. And send no keys without asking first
+which window is in front: the owner's own Utopia may be.
 
 A check of the app itself: `UTOPIA_SUPPORT_DIR=<a new folder>` and
 `UTOPIA_RUN=<steps>` (`app\Utopia\MainWindow.Run.cs` lists the steps; they
@@ -169,7 +197,7 @@ repository is ever made public, nothing needs changing.
 
 ## Parity with the Mac app
 
-Everything in the Mac app at 0.3.3 is here, except:
+Everything in the Mac app at 0.3.4 is here, except:
 
 - Alliance's notices are not system notifications (see Decisions).
 - Find and Replace in a file asks for both texts and replaces every match;
@@ -184,13 +212,21 @@ Everything in the Mac app at 0.3.3 is here, except:
 - The Mac's `update.offer` core method is not used: the Windows update
   design is Heracles' (a signed feed), not the Mac's (GitHub's API and a
   code signature).
+- The Mac's mends of the window's top strip (its height after a resize) and
+  of programs an extension was unpacked with (their permission to run) have
+  no counterpart: the first is laid out by WPF (and checked), the second
+  does not exist on Windows. `vsix.repair` is in the core and not called.
+- Reset Layout keeps extensions' pages and diffs open, as it does files; the
+  Mac drops their tabs.
+- Of an extension's tab icon in SVG, the plain shapes are drawn
+  (`SvgIcon.cs`); masks, text and gradients are not.
 - `scripts/test-alliance.sh` has no Windows form. Its rules are the unit
   tests in `AllianceRulesTests.cs`; what two copies do together was
   checked by hand (see "Not verified").
 
 ## For the Mac repository
 
-The core here is the Mac's at `9b65367` with these changes, each written
+The core here is the Mac's at `2ecba21` with these changes, each written
 so that the Mac repository can take it as it is:
 
 - `Cargo.toml`: `cdylib` among the crate types, for the DLL.
@@ -204,16 +240,41 @@ so that the Mac repository can take it as it is:
   the tests use `cmd` where there is no `/bin/sh`.
 - `alliance.rs`: two tests take "connection reset" as well as "closed".
 
-And the extension host (`Resources\exthost`), changed after the 0.3.3
-release was built, so the published 0.3.3 has the Mac's files as they
-were:
+And the extension host (`Resources\exthost`; the published Windows 0.3.3
+has none of this):
 
 - `types.js`: `Uri.fsPath` on Windows is `c:\folder\file`, as VS Code
   gives it, where the Mac's returned the URI's path (`/c:/folder/file`),
   which no program on Windows can open. Unchanged on other systems.
 - `host.js`: globs are matched against paths written with "/"
   (`slashed`), and a file is found to be inside a workspace folder by the
-  system's own separator.
+  system's own separator. Which extension asks for `vscode` is told by its
+  folder without regard to capitals on Windows (`inside`), and `env.shell`
+  there is `ComSpec`.
+- `views.js`: the address of a file on another computer keeps that
+  computer's name (`/file//server/share/...`). Nothing changes where a file
+  has no such name.
+
+- Mended in both files, and as wrong on the Mac (found by a review here, each
+  with a check in `test-exthost.js`): a view starts its extension although
+  the extension does not say `onView` (VS Code has not asked for it since
+  1.74); a page waits for its own extension to start and not for all of
+  them; a view closed while its extension starts can be opened again; a diff
+  has both texts as they are now; `workspace.fs` copies and moves to and
+  from an extension's own file system; a tab's icon is the one for the
+  theme in use.
+
+Three more are in the Mac's Swift, by reading it, and mended here in C#: an
+extension that closes "the active editor" closes a terminal if that is the
+active pane (`ActiveDocument`); a change of a tab's title or unsaved mark is
+not told to the extensions (`PaneChanged`); and a page whose extensions were
+restarted while another workspace was in front stays empty on return
+(`Loaded` in `WebviewPane`).
+
+And the tests, `tools\e2e\test-exthost.js` with its fixture: they run on
+both systems, and the picture a page must not see is a real one. The Mac's
+check asks for `/etc/hosts` as a picture, which would not show even if the
+page were allowed to read it.
 
 ## Not verified
 
@@ -224,17 +285,26 @@ changes and diffs, the git graph, a PowerShell and a cmd terminal, the
 palettes, settings, theme switching, the keyboard pane, and Alliance
 between two copies on one PC (forming with the six digits, a counterpart,
 a program started on the worker and shown on the prime, typing into it,
-ending it, leaving). The Rust tests (72) and the .NET tests (229) pass.
+ending it, leaving).
 
-Not checked, because this PC has no Node.js, no language server and no
-second machine to hand, or because it needs a person:
+Checked for 0.3.4, the same way: the extension host (on VS Code's Node 24),
+pages in tabs and as side views, their files, messages, links, menus and
+themes, pages without scripts, diffs, pages after a restart of the
+extensions and of the app, a page torn off and gathered, a palette and a
+drag over a page, real typing in a page with the app's shortcuts from
+inside it, and a page whose renderer, or whose whole engine, was ended under
+it. Claude Code's own extension (2.1.337, the one in this PC's VS Code)
+opens its chat and shows its sign-in page.
 
-- **The extension host**: never run on Windows. Reading it found that
-  `Uri.fsPath` gave `/c:/...` on Windows, so in the published 0.3.3 an
-  extension that opens a file by its path will fail. That is mended on
-  `main` (see "For the Mac repository"), unrun: the mend goes out with the
-  next release, once somebody has run an extension with Node.js here. The
-  rest of the two files has been skimmed for "/" only, not read through.
+Not checked, because this PC has no Node.js of its own, no language server
+and no second machine to hand, or because it needs a person:
+
+- **A conversation in Claude Code's chat**: the trial had no sign-in, so
+  nothing was asked of it, no picture pasted into it, and no edit of its
+  shown as a diff (the fixture's diff was).
+- **Extensions that were not tried**: only the fixture and Claude Code were.
+- **A PC without WebView2**: the pane says what is missing and where to get
+  it, which nobody has seen happen.
 - **Language servers and the debugger**: the code is the Mac's logic, and
   no server or adapter has been run against it here.
 - **Claude Code itself in the Claude pane and as a worker's run**: a
@@ -249,43 +319,29 @@ second machine to hand, or because it needs a person:
 
 ## Current state (update in every commit)
 
-**0.3.3, the first Windows version (2026-12-14).** The whole Mac app is
-ported: see "Parity with the Mac app" for what differs and "Not verified"
-for what nobody has tried yet. Packages for ARM64 and x64 are made by
-`tools\build.ps1`, and the release is `v0.3.3` on this repository:
-**published 2026-12-14 as build 2**, from commit `7d089a5`, with the
-installer, the disc image and the archive for each processor, the feed
-and the checksums. `main` is ahead of it by the mend to the extension
-host's paths (see "For the Mac repository"); nothing else.
+**0.3.4 (2026-12-16): extensions show their own pages**, level with the
+Mac's 0.3.4. New here: `Extensions\ExtensionViews.cs` (which page is where,
+the Extensions menu, diffs), `WebviewPane.cs`, `WebviewFiles.cs`,
+`WebviewBridge.cs`, `WebviewTheme.cs`, `Support\SvgIcon.cs`, the Mac's
+`views.js` and `when.js`, and two checks under `tools\e2e`. It is the first
+version in which the extension host has been run on Windows.
 
-What was run of the packages, on the ARM64 PC they were built on: both
-folders were started on a trial settings folder and passed the same
-scripted run (a workspace, a file with its colours, a command typed into
-a terminal, a search), the x64 one under Windows' emulation; it has not
-run on an x64 PC. The ARM64 installer was run silently into a folder of
-its own and uninstalled again: the files, the Start menu entry and the
-key under "Installed apps" came and went, and nothing was left. The
-app's signed-in call to GitHub's API was run against this repository
-(`github:` in `UTOPIA_RUN`).
+Tests: 72 in Rust, 258 in .NET, 76 checks of the extension host
+(`test-exthost.js`) and 40 of the app (`test-panes.ps1`), all passing on
+the ARM64 build.
 
-After the release was out: every file on it was compared with what was
-built (its length and its SHA-256 as GitHub gives them, and the ARM64
-installer fetched whole), and the packaged ARM64 copy was pointed at the
-published feed (`--updater-feed`, on a trial folder): the address
-answered "not found", it asked again with this PC's sign-in, took the
-feed's signature, and said it is the newest version there is. No copy has
-yet updated itself from a published release: there has only been one. The
-next release is the first that an installed copy will be offered, so
-watch that one happen (Heracles has `tools\e2e\check-update.ps1` and
-`check-published-update.ps1` to port for it).
+The release is `v0.3.4` on this repository, made from the commit that says
+this. What was run of its packages, and whether 0.3.3 updated itself to it,
+is written here by the commit after it.
 
 The owner still has to keep a copy of the update key:
 `tools\update-key.ps1 -Export <file>`, into a password manager, then
-delete the file.
+delete the file. And this PC has no Node.js, so extensions that run code do
+not start in the installed copy until it has:
+`winget install OpenJS.NodeJS.LTS`.
 
-Next, in the order that seems most useful: run the extension host with
-Node.js (its paths were mended unrun) and read the rest of `host.js`; run
-`rust-analyzer` and a debugger;
-form an alliance with the Mac; port `scripts/test-alliance.sh` as a
-PowerShell check under `tools\e2e`; a replace bar; a row for `nodePath` in
-Settings.
+Next, in the order that seems most useful: hold a conversation in Claude
+Code's chat, with a picture and an edit; take the mends above to the Mac
+repository; run `rust-analyzer` and a debugger; form an alliance with the
+Mac; port `scripts/test-alliance.sh` as a PowerShell check under
+`tools\e2e`; a replace bar; a row for `nodePath` in Settings.
