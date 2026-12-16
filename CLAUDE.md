@@ -330,9 +330,28 @@ Tests: 72 in Rust, 258 in .NET, 76 checks of the extension host
 (`test-exthost.js`) and 40 of the app (`test-panes.ps1`), all passing on
 the ARM64 build.
 
-The release is `v0.3.4` on this repository, made from the commit that says
-this. What was run of its packages, and whether 0.3.3 updated itself to it,
-is written here by the commit after it.
+The release is `v0.3.4` on this repository: **published 2026-12-16 as
+build 4**, from commit `94e9751`, with the installer, the disc image and
+the archive for each processor, the feed and the checksums. `main` is ahead
+of it by this note only.
+
+What was run of the packages, on the ARM64 PC they were built on: both
+folders, the x64 one under Windows' emulation, passed a scripted run without
+clicks (a file, a command in a terminal, a page with its files and messages,
+a diff, a page torn off and gathered, the extensions restarted). The 40
+checks of `test-panes.ps1` were run on the development build of the same
+source, not on the packages: a firewall prompt for the Rust tests, which is
+the owner's to answer, covered the screen. `app -Arch x64` does not start
+on this PC, which has no x64 .NET; the package brings its own. **The
+installers were not run**: the owner's own copy is installed here under the
+same id, and a trial install would take over its entry. The script changed
+by one line, which removes the web view's folder on uninstalling.
+
+Every file on the release was compared with what was built (length and
+SHA-256). And **the update was watched for the first time**: a separate copy
+of the published 0.3.3, on a trial folder and pointed at the published feed,
+found 0.3.4, fetched and verified it, put it in its own place and started
+again as 0.3.4.
 
 The owner still has to keep a copy of the update key:
 `tools\update-key.ps1 -Export <file>`, into a password manager, then
