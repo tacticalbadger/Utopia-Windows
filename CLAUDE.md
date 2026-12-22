@@ -13,17 +13,18 @@ git graph, terminals, Claude Code in a pane, and Alliance (one machine
 works through another). This repository is its native Windows app: a C#
 (WPF) shell over the Rust core `utopia-core`.
 
-**The Mac app is the behavioural reference**, at its commit `2ecba21`
-(its 0.3.4, 2026-12-15). Its repository is cloned beside this one
+**The Mac app is the behavioural reference**, at its commit `681c381`
+(its 0.3.5, 2026-12-19). Its repository is cloned beside this one
 (`..\ProjectUtopia`, https://github.com/tacticalbadger/ProjectUtopia,
 **private**). Read it; never add it as a remote here and never push to it.
 Its working tree may be behind: `git fetch origin` there, then read from
 `origin/main` (`git show origin/main:Sources/Utopia/DockView.swift`,
-`git log --oneline 2ecba21..origin/main` for what is new since). When
+`git log --oneline 681c381..origin/main` for what is new since). Its
+`docs/superpowers/specs` has the design of each larger thing. When
 this file is silent, do what the Mac app does.
 
 **A Windows version carries the Mac's number**, as Heracles does: this app
-at 0.3.4 does what the Mac app does at 0.3.4, except for what "Parity with
+at 0.3.5 does what the Mac app does at 0.3.5, except for what "Parity with
 the Mac app" below lists.
 
 **One branch: `main`.** The owner asked for the first port to be committed,
@@ -32,6 +33,11 @@ and push when the owner says. A run started by Alliance (see the Mac's
 README) is the owner's standing request to bring the app level with the
 lead's new version, commit and push it, build the release and leave it on
 GitHub as a **draft**, and publish nothing.
+
+Owner, 2026-12-22, of this app and Heracles together: "utopia-windows and
+heracles windows have both received some updates. get the apps to parity
+and publish new builds". So 0.3.5 was ported, committed, pushed and
+published the same day.
 
 ## Decisions
 
@@ -102,6 +108,24 @@ Claude's calls within that, each open to change:
 - **Alliance tells the owner things in the status bar**, and flashes the
   taskbar button when the app is not in front. A toast needs the app to be
   registered with Windows, which only an installed copy is.
+- **The pane layout's rules are in `app\Utopia\Model`** (`DockModel.cs`,
+  `DockResize.cs`), with no view in them, where the Mac has a module of
+  its own (`Sources/UtopiaDock`). `DockTests.cs` is the Mac's
+  `DockChecks.swift`, check for check, with its layout and its numbers.
+  **A split's sizes are worked out in one place** (`DockLayout.Sizes`),
+  and a half point is rounded away from nothing there, as Swift rounds
+  it: .NET's own rounding goes to the even number, and a pane would then
+  be a point narrower here than on the Mac.
+- **A drag with Alt is followed by the dock**, not by the handle that was
+  pressed (`BeginIndividualDrag` in `DockView.cs`): the dock takes the
+  mouse, because regrouping the panes replaces that handle and its split
+  in the middle of the drag. The Mac follows the drag inside the press and
+  has to keep the old views alive meanwhile; WPF needs nothing of the
+  kind. **The stretch stays in the accent colour for as long as it is
+  dragged**; on the Mac it goes when the panes are regrouped.
+- **Letting go of Alt over a line does not call up the window's menu**
+  (`KeyChanged` in `DividerHandle`). Windows gives Alt by itself to the
+  menu, and the next key would have gone there after a look at a stretch.
 - **Paths**: a file is always written Windows' way with a capital drive
   letter (`Paths.Canonical`), because panes are told apart by it; a path
   inside a workspace is written with "/" as git writes one, and the core
@@ -152,10 +176,12 @@ tools\publish.ps1 -DryRun               # every check, nothing sent
 tools\publish.ps1                       # the release (draft, files, publish)
 tools\make-icon.ps1                     # only after changing the icon
 node tools\e2e\test-exthost.js          # the extension host, without the app
-tools\e2e\test-panes.ps1                # the window, the panes' menus, extensions' pages
+tools\e2e\test-panes.ps1                # the window, the panes' menus, resizing panes, extensions' pages
 ```
 
-The last one opens windows and moves the pointer for about two minutes.
+The last one opens windows and moves the pointer for about three minutes,
+and holds the Alt key down three times, each time only after finding that
+its own window is the one in front.
 Extensions need Node.js, and where there is none the copy inside VS Code
 does: `ELECTRON_RUN_AS_NODE=1` and `Code.exe` in place of `node` (the panes
 check finds it by itself; a trial run needs that variable and `nodePath` in
@@ -169,7 +195,12 @@ A check of the app itself: `UTOPIA_SUPPORT_DIR=<a new folder>` and
 `UTOPIA_RUN=<steps>` (`app\Utopia\MainWindow.Run.cs` lists the steps; they
 log to `utopia.log` in that folder as `run: ...`). `capture:<png>` is a
 picture of the window, `termtype:`/`termtext` type into and read a
-terminal, `panes` and `status` say what is open. Two copies form an
+terminal, `panes` and `status` say what is open. `layout:<label>` says the
+tree of panes in words and where each group is, `stretch:x,y` the part of
+a line a drag with Alt there would move, and `drag:x1,y1,x2,y2` (with
+`,alt`) drags a line without touching the pointer: it calls what the
+mouse's handlers call. `realdrag:` and `realhover:x,y` use the real
+pointer and the real Alt key, for the handlers themselves. Two copies form an
 alliance on one PC with `UTOPIA_ALLIANCE_PORT` and the `alliance:` steps;
 `alliance:obey <file>` does the steps appended to a file, a line each.
 This machine's clock steps backwards now and then: build with
@@ -197,7 +228,7 @@ repository is ever made public, nothing needs changing.
 
 ## Parity with the Mac app
 
-Everything in the Mac app at 0.3.4 is here, except:
+Everything in the Mac app at 0.3.5 is here, except:
 
 - Alliance's notices are not system notifications (see Decisions).
 - Find and Replace in a file asks for both texts and replaces every match;
@@ -220,13 +251,18 @@ Everything in the Mac app at 0.3.4 is here, except:
   Mac drops their tabs.
 - Of an extension's tab icon in SVG, the plain shapes are drawn
   (`SvgIcon.cs`); masks, text and gradients are not.
+- Of the Mac's checks of resizing, one has no counterpart: that the views a
+  drag began in last until it ends. It guards a fault of the Mac's own
+  making (a view let go while its press is still being followed), which
+  cannot happen where the dock follows the drag (see Decisions).
 - `scripts/test-alliance.sh` has no Windows form. Its rules are the unit
   tests in `AllianceRulesTests.cs`; what two copies do together was
   checked by hand (see "Not verified").
 
 ## For the Mac repository
 
-The core here is the Mac's at `2ecba21` with these changes, each written
+The core here is the Mac's at `681c381` (which differs from `2ecba21` in
+its version number alone) with these changes, each written
 so that the Mac repository can take it as it is:
 
 - `Cargo.toml`: `cdylib` among the crate types, for the DLL.
@@ -296,8 +332,27 @@ inside it, and a page whose renderer, or whose whole engine, was ended under
 it. Claude Code's own extension (2.1.337, the one in this PC's VS Code)
 opens its chat and shows its sign-in page.
 
-Not checked, because this PC has no Node.js of its own, no language server
+Checked for 0.3.5: the layout's rules by the Mac's own checks (28 tests),
+and in the real window by `test-panes.ps1`: the stretch a drag with Alt
+would move, a plain drag, a drag with Alt on a line with no crossing and
+on one stretch of a line with one, the snap, a click and a drag of one
+point that change nothing, and the sizes after a restart; then the same
+with the real pointer and the real Alt key (the colour on a line while Alt
+is held and gone when it is let go, a snap, a regrouping, a plain drag).
+The colour was looked at in a picture.
+
+Not checked, because this PC has no language server
 and no second machine to hand, or because it needs a person:
+
+- **Resizing in a pane window**: the dock there is the same class, and no
+  check drags a line in one. **A hand on a mouse**: the real pointer was
+  moved by the check, in three jumps. **A line beside an extension's
+  page**: the page is a window of its own, which covers the handle's edge
+  on its side, so the line is grasped from the other pane's side or on the
+  line itself, and only the line's own point shows the accent colour. This
+  was so for a plain drag before 0.3.5, and nobody has tried either.
+  **A display that is not scaled by a whole number** (125 %, 150 %): the
+  rules work in points and this PC is at 200 %.
 
 - **A conversation in Claude Code's chat**: the trial had no sign-in, so
   nothing was asked of it, no picture pasted into it, and no edit of its
@@ -319,48 +374,39 @@ and no second machine to hand, or because it needs a person:
 
 ## Current state (update in every commit)
 
-**0.3.4 (2026-12-16): extensions show their own pages**, level with the
-Mac's 0.3.4. New here: `Extensions\ExtensionViews.cs` (which page is where,
-the Extensions menu, diffs), `WebviewPane.cs`, `WebviewFiles.cs`,
-`WebviewBridge.cs`, `WebviewTheme.cs`, `Support\SvgIcon.cs`, the Mac's
-`views.js` and `when.js`, and two checks under `tools\e2e`. It is the first
-version in which the extension host has been run on Windows.
+**0.3.5 (2026-12-22): Alt-drag a line to resize one pane at a time**, level
+with the Mac's 0.3.5 (its ten commits `2ecba21..681c381`). New here:
+`Model\DockResize.cs` (the sizes of panes in points, the stretches of a
+line, a stretch made a line of its own, a line moved while the panes beyond
+it keep their size), the gesture, the accent colour on a stretch and the
+dock following the drag in `Dock\DockView.cs`, five steps for a scripted
+run (`drag`, `stretch`, `layout`, and with the real pointer `realdrag` and
+`realhover`), `DockTests.cs`, and the "resizing" part of
+`tools\e2e\test-panes.ps1`. A plain drag does what it did, and a layout
+made with Alt is an ordinary layout, saved and read as before. The core is
+unchanged but for its version number.
 
-Tests: 72 in Rust, 258 in .NET, 76 checks of the extension host
-(`test-exthost.js`) and 40 of the app (`test-panes.ps1`), all passing on
-the ARM64 build.
+Tests: 72 in Rust, 286 in .NET (28 of them the layout's), 76 checks of the
+extension host (`test-exthost.js`) and 67 of the app (`test-panes.ps1`, 27
+of them resizing), all passing on the ARM64 build. **This PC has Node.js
+now** (26.15), so both checks ran on it and not on the copy inside VS Code,
+for the first time. The Rust tests were run before the core's version
+number was changed, which is all that changed in it: a test program built
+afresh asks about the firewall (Alliance's tests listen), and that question
+is the owner's to answer.
 
-The release is `v0.3.4` on this repository: **published 2026-12-16 as
-build 4**, from commit `94e9751`, with the installer, the disc image and
-the archive for each processor, the feed and the checksums. `main` is ahead
-of it by this note only.
-
-What was run of the packages, on the ARM64 PC they were built on: both
-folders, the x64 one under Windows' emulation, passed a scripted run without
-clicks (a file, a command in a terminal, a page with its files and messages,
-a diff, a page torn off and gathered, the extensions restarted). The 40
-checks of `test-panes.ps1` were run on the development build of the same
-source, not on the packages: a firewall prompt for the Rust tests, which is
-the owner's to answer, covered the screen. `app -Arch x64` does not start
-on this PC, which has no x64 .NET; the package brings its own. **The
-installers were not run**: the owner's own copy is installed here under the
-same id, and a trial install would take over its entry. The script changed
-by one line, which removes the web view's folder on uninstalling.
-
-Every file on the release was compared with what was built (length and
-SHA-256). And **the update was watched for the first time**: a separate copy
-of the published 0.3.3, on a trial folder and pointed at the published feed,
-found 0.3.4, fetched and verified it, put it in its own place and started
-again as 0.3.4.
+The release is `v0.3.5` on this repository, made from the commit that says
+this. What was run of its packages, and whether 0.3.4 updated itself to it,
+is written here by the commit after it. The release before it is `v0.3.4`,
+published 2026-12-16 as build 4 from commit `94e9751`; what was checked of
+that one is in the notes of commit `1dca3f8`.
 
 The owner still has to keep a copy of the update key:
 `tools\update-key.ps1 -Export <file>`, into a password manager, then
-delete the file. And this PC has no Node.js, so extensions that run code do
-not start in the installed copy until it has:
-`winget install OpenJS.NodeJS.LTS`.
+delete the file.
 
 Next, in the order that seems most useful: hold a conversation in Claude
-Code's chat, with a picture and an edit; take the mends above to the Mac
-repository; run `rust-analyzer` and a debugger; form an alliance with the
-Mac; port `scripts/test-alliance.sh` as a PowerShell check under
-`tools\e2e`; a replace bar; a row for `nodePath` in Settings.
+Code's chat, with a picture and an edit; take the mends under "For the Mac
+repository" to the Mac repository; run `rust-analyzer` and a debugger; form
+an alliance with the Mac; port `scripts/test-alliance.sh` as a PowerShell
+check under `tools\e2e`; a replace bar; a row for `nodePath` in Settings.

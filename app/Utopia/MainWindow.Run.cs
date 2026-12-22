@@ -270,6 +270,58 @@ internal sealed partial class MainWindowController
                 if (at is [{ } x, { } y]) Click(Window, new Point(x, y));
                 break;
             }
+            case "drag":
+            {
+                // "drag:x1,y1,x2,y2" presses on the line at the first point of the dock,
+                // moves to the second and lets go, without touching the real pointer;
+                // ",alt" holds Alt. Points are from the dock's top left.
+                var parts = arg.Split(',');
+                if (ws is not null && parts.Take(4).Select(Number).ToList() is [{ } x1, { } y1, { } x2, { } y2])
+                {
+                    var alt = parts.Skip(4).Any(part => part.Trim() == "alt");
+                    ws.Dock.UpdateLayout();
+                    var dragged = ws.Dock.DragLine(new Point(x1, y1), new Point(x2, y2), alt);
+                    ws.Dock.UpdateLayout();
+                    Say($"drag {arg}: {(dragged ? "done" : "there is no line there")}");
+                }
+                break;
+            }
+            case "realdrag":
+                if (ws is not null) RealDragStep(ws, arg);
+                break;
+            case "realhover":
+                if (ws is not null) RealHoverStep(ws, arg);
+                break;
+            case "stretch":
+            {
+                // "stretch:x,y" says the part of a line that a drag with Alt at that point
+                // of the dock would move by itself, and shows it as holding Alt there does.
+                if (ws is not null && arg.Split(',').Select(Number).ToList() is [{ } x, { } y])
+                {
+                    ws.Dock.UpdateLayout();
+                    var point = new Point(x, y);
+                    var found = ws.Dock.StretchRect(point) is { } bar ? $"{(int)bar.X},{(int)bar.Y},{(int)bar.Width},{(int)bar.Height}" : "none";
+                    ws.Dock.ShowStretch(point);
+                    Say($"stretch at {arg} = {found}");
+                }
+                break;
+            }
+            case "layout":
+                // "layout:label" says the tree's shape and where each group is on
+                // screen, as kind=x,y,width,height from the dock's top left.
+                if (ws is not null)
+                {
+                    ws.Dock.UpdateLayout();
+                    var places = ws.Dock.Model.Groups.Select(group =>
+                    {
+                        var kind = group.Tabs.Count > 0 ? group.Tabs[0].Kind.RawValue() : "empty";
+                        if (!ws.Dock.GroupViews.TryGetValue(group.Id, out var view)) return $"{kind}=?";
+                        var corner = view.TranslatePoint(new Point(0, 0), ws.Dock);
+                        return $"{kind}={(int)corner.X},{(int)corner.Y},{(int)view.ActualWidth},{(int)view.ActualHeight}";
+                    });
+                    Say($"layout[{arg}] {ws.Dock.Model.Root.Outline} | {string.Join(" ", places)}");
+                }
+                break;
             case "dragdrop":
             {
                 // The drop half of dragging a pane: where a pane dropped at x,y
@@ -571,6 +623,12 @@ internal sealed partial class MainWindowController
     private static extern void mouse_event(uint flags, int x, int y, uint data, nuint extra);
 
     [DllImport("user32.dll")]
+    private static extern void keybd_event(byte key, byte scan, uint flags, nuint extra);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
     private static extern bool PrintWindow(IntPtr window, IntPtr context, uint flags);
 
     [DllImport("user32.dll")]
@@ -626,6 +684,129 @@ internal sealed partial class MainWindowController
         mouse_event(right ? rightDown : leftDown, 0, 0, 0, 0);
         mouse_event(right ? rightUp : leftUp, 0, 0, 0, 0);
         Ui.After(0.3, () => SetCursorPos(before.X, before.Y));
+    }
+
+    /// <summary>
+    /// "realdrag:x1,y1,x2,y2" drags with the real pointer from one point of
+    /// the dock to another, by way of the point halfway, and puts the pointer
+    /// back; ",alt" holds the real Alt key meanwhile. It is for what "drag"
+    /// cannot reach, which is the handling of the mouse itself, and takes a
+    /// second and a half. Nothing is pressed, and no key is sent, unless this
+    /// window is the one in front.
+    /// </summary>
+    private void RealDragStep(WorkspaceController ws, string arg)
+    {
+        var parts = arg.Split(',');
+        if (parts.Take(4).Select(Number).ToList() is not [{ } x1, { } y1, { } x2, { } y2]) return;
+        var alt = parts.Skip(4).Any(part => part.Trim() == "alt");
+        var dock = ws.Dock;
+        if (PresentationSource.FromVisual(dock) is null) return;
+        dock.UpdateLayout();
+        var from = dock.PointToScreen(new Point(x1, y1));
+        var to = dock.PointToScreen(new Point(x2, y2));
+        var window = new WindowInteropHelper(Window).Handle;
+        const uint leftDown = 0x0002, leftUp = 0x0004, keyUp = 0x0002;
+        const byte altKey = 0x12;
+        GetCursorPos(out var before);
+        void Place(Point at) => SetCursorPos((int)Math.Round(at.X), (int)Math.Round(at.Y));
+        // Each thing a hand does comes a moment after the one before, so
+        // that the window has dealt with one before the next arrives.
+        var steps = new Queue<Action>();
+        void Next()
+        {
+            if (steps.Count == 0) return;
+            steps.Dequeue()();
+            Ui.After(0.12, Next);
+        }
+        void Stop(string why)
+        {
+            steps.Clear();
+            SetCursorPos(before.X, before.Y);
+            Say($"realdrag {arg}: {why}; nothing was pressed");
+        }
+        steps.Enqueue(() =>
+        {
+            if (!TabDrag.IsOver(Window, from) || !TabDrag.IsOver(Window, to)) Stop("another window is in front there");
+            else if (GetForegroundWindow() != window) Window.Activate();
+        });
+        steps.Enqueue(() =>
+        {
+            // A key goes to whichever window is in front, so none is sent to another's.
+            if (GetForegroundWindow() != window) Stop("this window is not the one in front");
+            else Place(from);
+        });
+        steps.Enqueue(() => { if (alt) keybd_event(altKey, 0, 0, 0); });
+        steps.Enqueue(() => mouse_event(leftDown, 0, 0, 0, 0));
+        steps.Enqueue(() => Place(new Point((from.X + to.X) / 2, (from.Y + to.Y) / 2)));
+        steps.Enqueue(() => Place(to));
+        steps.Enqueue(() => mouse_event(leftUp, 0, 0, 0, 0));
+        steps.Enqueue(() => { if (alt) keybd_event(altKey, 0, keyUp, 0); });
+        steps.Enqueue(() =>
+        {
+            SetCursorPos(before.X, before.Y);
+            Say($"realdrag {arg}: done");
+        });
+        Next();
+    }
+
+    /// <summary>
+    /// "realhover:x,y" rests the real pointer on a point of the dock, holds
+    /// the real Alt key down and lets it go again, and says whether the
+    /// stretch of a line was shown at each of the three moments. Then the
+    /// pointer goes back. Nothing is done unless this window is the one in
+    /// front.
+    /// </summary>
+    private void RealHoverStep(WorkspaceController ws, string arg)
+    {
+        if (arg.Split(',').Select(Number).ToList() is not [{ } x, { } y]) return;
+        var dock = ws.Dock;
+        if (PresentationSource.FromVisual(dock) is null) return;
+        dock.UpdateLayout();
+        var at = dock.PointToScreen(new Point(x, y));
+        var window = new WindowInteropHelper(Window).Handle;
+        const uint keyUp = 0x0002;
+        const byte altKey = 0x12;
+        GetCursorPos(out var before);
+        var seen = new List<string>();
+        var steps = new Queue<Action>();
+        void Next()
+        {
+            if (steps.Count == 0) return;
+            steps.Dequeue()();
+            Ui.After(0.15, Next);
+        }
+        void Stop(string why)
+        {
+            steps.Clear();
+            Say($"realhover {arg}: {why}; nothing was pressed");
+        }
+        steps.Enqueue(() =>
+        {
+            if (!TabDrag.IsOver(Window, at)) Stop("another window is in front there");
+            else if (GetForegroundWindow() != window) Window.Activate();
+        });
+        steps.Enqueue(() =>
+        {
+            if (GetForegroundWindow() != window) Stop("this window is not the one in front");
+            else SetCursorPos((int)Math.Round(at.X), (int)Math.Round(at.Y));
+        });
+        steps.Enqueue(() =>
+        {
+            seen.Add($"resting={dock.ShowsStretch}");
+            keybd_event(altKey, 0, 0, 0);
+        });
+        steps.Enqueue(() =>
+        {
+            seen.Add($"with Alt={dock.ShowsStretch}");
+            keybd_event(altKey, 0, keyUp, 0);
+        });
+        steps.Enqueue(() =>
+        {
+            seen.Add($"after={dock.ShowsStretch}");
+            SetCursorPos(before.X, before.Y);
+            Say($"realhover {arg}: {string.Join(", ", seen)}");
+        });
+        Next();
     }
 
     // ----- Extensions -----

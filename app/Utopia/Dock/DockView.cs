@@ -14,7 +14,7 @@ internal sealed class SplitView : Panel
     private double[] fractions;
 
     public Action<double[]>? OnChange;
-    public double Minimum { get; set; } = 70;
+    public double Minimum { get; set; } = DockLayout.MinimumPane;
 
     public SplitView(bool vertical, List<FrameworkElement> views, IReadOnlyList<double> fractions)
     {
@@ -34,24 +34,35 @@ internal sealed class SplitView : Panel
 
     public bool Vertical => vertical;
 
+    /// <summary>The handle on the line after the pane with this index.</summary>
+    internal DividerHandle? Handle(int index) => index >= 0 && index < handles.Count ? handles[index] : null;
+
     private double Length(Size size) => vertical ? size.Height : size.Width;
 
-    /// <summary>Where each pane starts and how long it is, along the split.</summary>
+    /// <summary>
+    /// Where each pane starts and how long it is, along the split. The same
+    /// arithmetic the layout's own rules use, so that what is drawn and what
+    /// a drag decides cannot disagree.
+    /// </summary>
     private List<(double Start, double Size)> Places(Size size)
     {
         var places = new List<(double, double)>();
-        var length = Length(size);
-        var usable = Math.Max(0, length - (panes.Count - 1));
-        var total = fractions.Sum();
         double position = 0;
-        for (var i = 0; i < panes.Count; i++)
+        foreach (var extent in DockLayout.Sizes(Length(size), fractions))
         {
-            var share = total > 0 ? fractions[i] / total : 1.0 / panes.Count;
-            var extent = i == panes.Count - 1 ? Math.Max(0, length - position) : Math.Round(usable * share);
             places.Add((position, extent));
-            position += extent + 1;
+            position += extent + DockLayout.Gap;
         }
         return places;
+    }
+
+    /// <summary>Shows fractions that a rule of the layout changed.</summary>
+    public void SetFractions(IReadOnlyList<double> changed)
+    {
+        if (changed.Count != panes.Count || changed.SequenceEqual(fractions)) return;
+        fractions = [.. changed];
+        InvalidateMeasure();
+        InvalidateArrange();
     }
 
     protected override Size MeasureOverride(Size available)
@@ -65,7 +76,10 @@ internal sealed class SplitView : Panel
         {
             panes[i].Measure(vertical ? new Size(available.Width, places[i].Size) : new Size(places[i].Size, available.Height));
         }
-        foreach (var handle in handles) handle.Measure(vertical ? new Size(available.Width, 7) : new Size(7, available.Height));
+        foreach (var handle in handles)
+        {
+            handle.Measure(vertical ? new Size(available.Width, DividerHandle.Thickness) : new Size(DividerHandle.Thickness, available.Height));
+        }
         return available;
     }
 
@@ -79,7 +93,9 @@ internal sealed class SplitView : Panel
             if (i < handles.Count)
             {
                 var edge = start + extent;
-                handles[i].Arrange(vertical ? new Rect(0, edge - 3, final.Width, 7) : new Rect(edge - 3, 0, 7, final.Height));
+                handles[i].Arrange(vertical
+                    ? new Rect(0, edge - DividerHandle.Reach, final.Width, DividerHandle.Thickness)
+                    : new Rect(edge - DividerHandle.Reach, 0, DividerHandle.Thickness, final.Height));
             }
         }
         return final;
@@ -118,20 +134,36 @@ internal sealed class SplitView : Panel
 
 internal sealed class DividerHandle : FrameworkElement
 {
-    private readonly SplitView split;
-    private readonly int index;
+    /// <summary>How far a handle reaches either side of its line, and so how wide it is: the line is a point across.</summary>
+    public const double Reach = 3;
+    public const double Thickness = Reach + DockLayout.Gap + Reach;
+
+    internal SplitView Split { get; }
+    internal int Index { get; }
     private readonly bool vertical;
     private bool dragging;
+    /// <summary>
+    /// The part of the line a drag with Alt would move by itself, drawn in the
+    /// accent colour while Alt is held with the pointer here, and while that
+    /// drag lasts.
+    /// </summary>
+    private Rect? highlight;
+    /// <summary>The window whose keys are watched while the pointer rests here.</summary>
+    private Window? watched;
 
     public DividerHandle(SplitView split, int index, bool vertical)
     {
-        this.split = split;
-        this.index = index;
+        Split = split;
+        Index = index;
         this.vertical = vertical;
         Cursor = vertical ? Cursors.SizeNS : Cursors.SizeWE;
         Panel.SetZIndex(this, 5);
         Notices.ThemeChanged += InvalidateVisual;
-        Unloaded += (_, _) => Notices.ThemeChanged -= InvalidateVisual;
+        Unloaded += (_, _) =>
+        {
+            Notices.ThemeChanged -= InvalidateVisual;
+            StopWatching();
+        };
     }
 
     protected override HitTestResult HitTestCore(PointHitTestParameters hit) => new PointHitTestResult(this, hit.HitPoint);
@@ -142,19 +174,99 @@ internal sealed class DividerHandle : FrameworkElement
             ? new Rect(0, Math.Floor(ActualHeight / 2), ActualWidth, 1)
             : new Rect(Math.Floor(ActualWidth / 2), 0, 1, ActualHeight);
         dc.DrawRectangle(T.B(K.Border), null, line);
+        // Beside a page of an extension's, which is a window of its own that
+        // nothing here can draw over, only the line itself shows the colour.
+        if (highlight is { } lit) dc.DrawRectangle(T.B(K.Accent), null, lit);
     }
+
+    // ----- The stretch a drag with Alt would move -----
+
+    private DockView? Dock
+    {
+        get
+        {
+            for (var at = Ui.ParentOf(this); at is not null; at = Ui.ParentOf(at))
+            {
+                if (at is DockView dock) return dock;
+            }
+            return null;
+        }
+    }
+
+    /// <summary>Shows a part of this line in the accent colour, measured from the handle's own corner, or with null stops showing one.</summary>
+    internal void Light(Rect? part)
+    {
+        if (highlight == part) return;
+        highlight = part;
+        InvalidateVisual();
+    }
+
+    private void PointerMoved()
+    {
+        if (dragging || Dock is not { } dock) return;
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) dock.ShowStretch(this, Mouse.GetPosition(dock));
+        else dock.ShowStretch(null, default);
+    }
+
+    protected override void OnMouseEnter(MouseEventArgs e)
+    {
+        // The keyboard's events go to whatever has the keyboard, so Alt going
+        // down or up while the pointer rests here is watched for separately.
+        if (watched is null && Window.GetWindow(this) is { } window)
+        {
+            watched = window;
+            window.PreviewKeyDown += KeyChanged;
+            window.PreviewKeyUp += KeyChanged;
+        }
+        PointerMoved();
+    }
+
+    protected override void OnMouseLeave(MouseEventArgs e) => StopWatching();
+
+    private void KeyChanged(object sender, KeyEventArgs e)
+    {
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key is not (Key.LeftAlt or Key.RightAlt)) return;
+        var shown = highlight is not null;
+        PointerMoved();
+        // Letting go of Alt by itself calls up the window's menu, and the
+        // next key would go to it. Here it only ends a look at a stretch.
+        if (e.IsUp && shown) e.Handled = true;
+    }
+
+    private void StopWatching()
+    {
+        if (watched is not null)
+        {
+            watched.PreviewKeyDown -= KeyChanged;
+            watched.PreviewKeyUp -= KeyChanged;
+            watched = null;
+        }
+        if (highlight is not null) Dock?.ShowStretch(null, default);
+        Light(null);
+    }
+
+    // ----- Dragging -----
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
-        dragging = true;
-        split.BeginDrag(e.GetPosition(split));
-        CaptureMouse();
         e.Handled = true;
+        // With Alt held the dock carries the drag out, because it may regroup
+        // the panes and replace this handle and its split.
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt) && Dock is { } dock && dock.LineOf(this) is { } line
+            && dock.BeginIndividualDrag(line, e.GetPosition(dock)))
+        {
+            return;
+        }
+        dragging = true;
+        Split.BeginDrag(e.GetPosition(Split));
+        CaptureMouse();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
-        if (dragging) split.Drag(index, e.GetPosition(split));
+        if (dragging) Split.Drag(Index, e.GetPosition(Split));
+        else PointerMoved();
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
@@ -162,7 +274,7 @@ internal sealed class DividerHandle : FrameworkElement
         if (!dragging) return;
         dragging = false;
         ReleaseMouseCapture();
-        split.EndDrag();
+        Split.EndDrag();
         e.Handled = true;
     }
 
@@ -170,7 +282,7 @@ internal sealed class DividerHandle : FrameworkElement
     {
         if (!dragging) return;
         dragging = false;
-        split.EndDrag();
+        Split.EndDrag();
     }
 }
 
@@ -228,10 +340,17 @@ internal sealed class DockView : Grid
     public DockLayout Model { get; }
     public IDockHost? Host { get; set; }
     public Dictionary<string, DockGroupView> GroupViews { get; private set; } = [];
+    /// <summary>The view of each split, by its node's id.</summary>
+    public Dictionary<string, SplitView> SplitViews { get; private set; } = [];
     public string? ActiveGroupId { get; set; }
 
     private FrameworkElement? rootView;
     private DockDropOverlay? overlay;
+    /// <summary>The handle showing the stretch a drag with Alt would move.</summary>
+    private DividerHandle? lit;
+
+    /// <summary>Whether the stretch a drag with Alt would move is being shown on some line.</summary>
+    internal bool ShowsStretch => lit is not null;
 
     public DockView(DockLayout model)
     {
@@ -253,6 +372,8 @@ internal sealed class DockView : Grid
         foreach (var group in GroupViews.Values) group.Release();
         if (rootView is not null) Children.Remove(rootView);
         GroupViews = [];
+        SplitViews = [];
+        lit = null;
         var view = Build(Model.Root);
         Children.Insert(0, view);
         rootView = view;
@@ -272,6 +393,7 @@ internal sealed class DockView : Grid
             return view;
         }
         var split = new SplitView(node.Vertical, [.. node.Children.Select(Build)], node.Fractions);
+        SplitViews[node.Id] = split;
         split.OnChange = fractions =>
         {
             node.Fractions = [.. fractions];
@@ -288,6 +410,215 @@ internal sealed class DockView : Grid
     public void ApplyTheme()
     {
         foreach (var group in GroupViews.Values) group.ApplyTheme();
+    }
+
+    // ----- Resizing one pane at a time -----
+
+    private DividerHandle? HandleAt(Point point) =>
+        rootView is null ? null : VisualTreeHelper.HitTest(this, point)?.VisualHit as DividerHandle;
+
+    /// <summary>The line a handle is on.</summary>
+    internal DockLine? LineOf(DividerHandle handle)
+    {
+        foreach (var (id, view) in SplitViews)
+        {
+            if (ReferenceEquals(view, handle.Split)) return new DockLine(id, handle.Index);
+        }
+        return null;
+    }
+
+    /// <summary>The line whose handle is at a point of the dock.</summary>
+    public DockLine? LineAt(Point point) => HandleAt(point) is { } handle ? LineOf(handle) : null;
+
+    /// <summary>
+    /// The stretch of a line that a drag with Alt at a point of the dock would
+    /// move by itself, as a bar three points thick over the line. Null away
+    /// from a line.
+    /// </summary>
+    public Rect? StretchRect(Point point)
+    {
+        var size = RenderSize;
+        if (LineAt(point) is not { } line || Model.Node(line.SplitId) is not { } split
+            || Model.Stretch(line, point, size) is not { } stretch || Model.Position(line, size) is not { } at)
+        {
+            return null;
+        }
+        var length = Math.Max(0, stretch.To - stretch.From);
+        return split.Vertical ? new Rect(stretch.From, at - 1, length, 3) : new Rect(at - 1, stretch.From, 3, length);
+    }
+
+    /// <summary>Shows that stretch on its line, as holding Alt with the pointer there does.</summary>
+    public void ShowStretch(Point point) => ShowStretch(HandleAt(point), point);
+
+    /// <summary>
+    /// Shows, on a handle, the stretch of its line that a drag with Alt at a
+    /// point would move by itself; with no handle, stops showing one.
+    /// </summary>
+    internal void ShowStretch(DividerHandle? handle, Point point)
+    {
+        if (handle is not null && LineOf(handle) is { } line) LightStretch(line, point);
+        else Light(null, null);
+    }
+
+    private void LightStretch(DockLine line, Point point)
+    {
+        var size = RenderSize;
+        if (!SplitViews.TryGetValue(line.SplitId, out var view) || view.Handle(line.Index) is not { } handle
+            || Model.Node(line.SplitId) is not { } split || Model.Stretch(line, point, size) is not { } stretch
+            || !Model.Frames(size).TryGetValue(split.Id, out var frame))
+        {
+            Light(null, null);
+            return;
+        }
+        // A handle is as long as its split is wide, with its line down the
+        // middle, so the bar is placed from the layout's own arithmetic and
+        // is right even before the views have been laid out again.
+        var length = Math.Max(0, stretch.To - stretch.From);
+        Light(handle, split.Vertical
+            ? new Rect(stretch.From - frame.Left, DividerHandle.Reach - 1, length, 3)
+            : new Rect(DividerHandle.Reach - 1, stretch.From - frame.Top, 3, length));
+    }
+
+    private void Light(DividerHandle? handle, Rect? part)
+    {
+        if (lit is not null && !ReferenceEquals(lit, handle)) lit.Light(null);
+        lit = part is null ? null : handle;
+        handle?.Light(part);
+    }
+
+    /// <summary>A drag with Alt held, from the press to letting go.</summary>
+    private sealed class LineDrag
+    {
+        public required DockStretch Stretch;
+        public required bool Vertical;
+        public required Point Start;
+        /// <summary>The dock's size when the drag began: the layout's rules are asked about that size throughout.</summary>
+        public required Size Size;
+        /// <summary>The line being moved, once the drag has begun in earnest and the stretch is a line of its own.</summary>
+        public DockLine? Own;
+        /// <summary>Where that line was then.</summary>
+        public double Origin;
+    }
+
+    private LineDrag? lineDrag;
+
+    /// <summary>
+    /// A drag with Alt held begins. Only the panes that touch the stretch of
+    /// the line under the pointer will change size: the stretch is made a line
+    /// of its own, and the panes beyond it keep their sizes. The dock follows
+    /// the mouse itself, because regrouping replaces the views the press was in.
+    /// </summary>
+    internal bool BeginIndividualDrag(DockLine line, Point start, bool follow = true)
+    {
+        if (lineDrag is not null || Model.Node(line.SplitId) is not { } split) return false;
+        var size = RenderSize;
+        if (Model.Stretch(line, start, size) is not { } stretch) return false;
+        lineDrag = new LineDrag { Stretch = stretch, Vertical = split.Vertical, Start = start, Size = size };
+        if (follow)
+        {
+            Cursor = split.Vertical ? Cursors.SizeNS : Cursors.SizeWE;
+            if (!CaptureMouse())
+            {
+                EndIndividualDrag();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    internal void ContinueIndividualDrag(Point now)
+    {
+        if (lineDrag is not { } drag) return;
+        var moved = drag.Vertical ? now.Y - drag.Start.Y : now.X - drag.Start.X;
+        if (drag.Own is null)
+        {
+            // Nothing is regrouped by a click, only by a drag that has begun.
+            if (Math.Abs(moved) < 2) return;
+            var line = Model.Isolate(drag.Stretch, drag.Size);
+            if (drag.Stretch.Band is not null) RebuildDuringDrag();
+            if (Model.Position(line, drag.Size) is not { } at)
+            {
+                EndIndividualDrag();
+                return;
+            }
+            drag.Own = line;
+            drag.Origin = at;
+        }
+        if (drag.Own is not { } own || Model.Settle(own, drag.Origin + moved, drag.Size) is not { } target) return;
+        Model.Move(own, target, drag.Size);
+        foreach (var (id, view) in SplitViews)
+        {
+            if (Model.Node(id) is { } node) view.SetFractions(node.Fractions);
+        }
+        LightStretch(own, now);
+    }
+
+    internal void EndIndividualDrag()
+    {
+        if (lineDrag is not { } drag) return;
+        lineDrag = null;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        ClearValue(CursorProperty);
+        Light(null, null);
+        if (drag.Own is not null) Host?.DockChanged();
+    }
+
+    /// <summary>
+    /// Rebuilds the views while the mouse is still down on one of them. The
+    /// keyboard stays with whatever had it.
+    /// </summary>
+    private void RebuildDuringDrag()
+    {
+        var focused = Keyboard.FocusedElement as UIElement;
+        Rebuild();
+        if (focused is not null && !ReferenceEquals(Keyboard.FocusedElement, focused) && focused.IsVisible) focused.Focus();
+    }
+
+    /// <summary>
+    /// A drag of the line at a point, as a hand makes one: the press, halfway,
+    /// the far point, letting go. For a scripted run, which must not touch the
+    /// real pointer. False when no line is there.
+    /// </summary>
+    internal bool DragLine(Point from, Point to, bool alt)
+    {
+        if (HandleAt(from) is not { } handle) return false;
+        var halfway = new Point((from.X + to.X) / 2, (from.Y + to.Y) / 2);
+        if (alt)
+        {
+            if (LineOf(handle) is not { } line || !BeginIndividualDrag(line, from, follow: false)) return false;
+            ContinueIndividualDrag(halfway);
+            ContinueIndividualDrag(to);
+            EndIndividualDrag();
+        }
+        else
+        {
+            var split = handle.Split;
+            split.BeginDrag(TranslatePoint(from, split));
+            split.Drag(handle.Index, TranslatePoint(halfway, split));
+            split.Drag(handle.Index, TranslatePoint(to, split));
+            split.EndDrag();
+        }
+        return true;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (lineDrag is not null) ContinueIndividualDrag(e.GetPosition(this));
+    }
+
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonUp(e);
+        if (lineDrag is null) return;
+        EndIndividualDrag();
+        e.Handled = true;
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        EndIndividualDrag();
     }
 
     // ----- Panes -----

@@ -167,6 +167,25 @@ internal sealed class DockNode : IJsonOnDeserialized
     [JsonIgnore]
     public PaneRef? ActiveTab => Active >= 0 && Active < Tabs.Count ? Tabs[Active] : null;
 
+    /// <summary>
+    /// The tree in words, for logs and checks: <c>row(column(explorer, gitGraph), webview)</c>.
+    /// A group is its panes' kinds joined by "+", a file is <c>editor:&lt;its id&gt;</c>,
+    /// and a group with no panes is <c>empty</c>.
+    /// </summary>
+    [JsonIgnore]
+    public string Outline
+    {
+        get
+        {
+            if (!IsSplit)
+            {
+                if (Tabs.Count == 0) return "empty";
+                return string.Join("+", Tabs.Select(tab => tab.Kind == PaneKind.Editor ? $"editor:{tab.Id}" : tab.Kind.RawValue()));
+            }
+            return (Vertical ? "column" : "row") + "(" + string.Join(", ", Children.Select(child => child.Outline)) + ")";
+        }
+    }
+
     public DockNode Copy()
     {
         try
@@ -179,7 +198,7 @@ internal sealed class DockNode : IJsonOnDeserialized
 }
 
 /// <summary>The layout tree of one workspace, and the ways it can be rearranged.</summary>
-internal sealed class DockLayout
+internal sealed partial class DockLayout
 {
     public DockNode Root { get; set; }
 

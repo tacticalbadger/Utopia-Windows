@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Checks the window's bars, the menus of the panes, and the pages and diffs
-    that extensions show.
+    Checks the window's bars, the menus of the panes, resizing them by
+    dragging the lines between them, and the pages and diffs that extensions
+    show.
 
 .DESCRIPTION
         tools\e2e\test-panes.ps1 [-App <Utopia.exe>] [-Node <node.exe>] [-Keep]
@@ -12,10 +13,13 @@
     Windows needs.
 
     It opens Utopia windows on screen while it runs, moves the pointer for
-    its clicks (and puts it back), and takes about two minutes. Leave the PC
-    alone meanwhile: a window in front of Utopia's is not clicked, and the
-    check that needed the click fails. It never clicks in a terminal, where a
-    right-click pastes what is on the clipboard.
+    its clicks and for three drags of the lines between panes (and puts it
+    back), holds the Alt key down for two of those drags and once more with
+    the pointer resting on a line, and takes about three minutes. Leave the
+    PC alone meanwhile: a window in front of Utopia's is not clicked, no key
+    is sent unless Utopia's window is the one in front, and the check that
+    needed either fails. It never clicks in a terminal, where a right-click
+    pastes what is on the clipboard.
 
     -App    the build to check; build\app\win-<this PC> when not given
     -Node   the Node.js that runs the extensions. When not given: the one on
@@ -69,11 +73,12 @@ function Write-Result([string]$what, [bool]$ok) {
     }
 }
 
-# Carries the steps out in a fresh copy, and keeps what it logged.
-function Invoke-Steps([string]$steps) {
-    $log = Join-Path $support 'utopia.log'
+# Carries the steps out in a fresh copy, and keeps what it logged. -Settings
+# names a settings folder other than the usual one.
+function Invoke-Steps([string]$steps, [string]$Settings = $support) {
+    $log = Join-Path $Settings 'utopia.log'
     if (Test-Path $log) { Remove-Item $log }
-    $set = @{ UTOPIA_SUPPORT_DIR = $support; UTOPIA_RUN = "$steps;quit" }
+    $set = @{ UTOPIA_SUPPORT_DIR = $Settings; UTOPIA_RUN = "$steps;quit" }
     if ($asNode) { $set['ELECTRON_RUN_AS_NODE'] = '1' }
     $before = @{}
     foreach ($name in $set.Keys) {
@@ -92,6 +97,33 @@ function Invoke-Steps([string]$steps) {
 function Assert-Logged([string]$what, [string]$pattern) { Write-Result $what (@($script:lines -match $pattern).Count -gt 0) }
 function Assert-Absent([string]$what, [string]$pattern) { Write-Result $what (@($script:lines -match $pattern).Count -eq 0) }
 function Get-LastState { return [string](@($script:lines -match 'run: state ') | Select-Object -Last 1) }
+
+# Two that must be the same, and two that must not be.
+function Assert-Same([string]$what, $got, $wanted) {
+    $ok = ("$got" -ne '') -and ("$got" -ne '-1') -and ("$got" -ceq "$wanted")
+    Write-Result $what $ok
+    if (-not $ok) { Write-Host "        got '$got', wanted '$wanted'" }
+}
+function Assert-Differ([string]$what, $one, $other) {
+    $ok = ("$one" -ne '') -and ("$other" -ne '') -and ("$one" -ne '-1') -and ("$other" -ne '-1') -and ("$one" -cne "$other")
+    Write-Result $what $ok
+    if (-not $ok) { Write-Host "        got '$one' and '$other'" }
+}
+
+# What a "layout:<label>" step said: the tree's shape, then " | ", then each
+# group as kind=x,y,width,height.
+function Get-Said([string]$label) {
+    $line = [string](@($script:lines -match "run: layout\[$label\] ") | Select-Object -Last 1)
+    if ($line -match "run: layout\[$label\] (.*)$") { return $Matches[1] }
+    return ''
+}
+function Get-Shape([string]$said) { return ($said -split ' \| ')[0] }
+# Number N of the group whose first pane is of that kind (1 x, 2 y, 3 width,
+# 4 height), and -1 when there is no such group.
+function Get-Part([string]$said, [string]$kind, [int]$n) {
+    if ($said -match " $kind=([0-9,]+)") { return [int](($Matches[1] -split ',')[$n - 1]) }
+    return -1
+}
 
 try {
     Write-Host 'window'
@@ -114,6 +146,57 @@ try {
             @('600,200', 'the settings'), @('600,250', 'the editor'), @('120,130', 'the commit message'), @('600,720', 'the output'))) {
         Assert-Logged "extensions are offered in $($place[1])" "menu at $($place[0]): .*$fixture"
     }
+
+    Write-Host 'resizing'
+    $resize = Join-Path $work 'resize'
+    New-Item -ItemType Directory -Force $resize | Out-Null
+    $sized = 'frame:60,60,1400,900;wait:2'
+    Invoke-Steps "open:$folder;$sized;dragdrop:claude,996,700;pane:search;split:down;wait:1;layout:built" -Settings $resize
+    $built = Get-Said 'built'
+    Assert-Same 'there is a layout to resize' (Get-Shape $built) 'row(column(explorer+sourceControl, search), column(gitGraph, row(terminal, claude)))'
+    # x is the line beside the explorer; y1 the line under it; y2 the line under the git graph.
+    $x = Get-Part $built 'explorer' 3
+    $y1 = (Get-Part $built 'search' 2) - 1
+    $y2 = (Get-Part $built 'terminal' 2) - 1
+    $high = (Get-Part $built 'search' 2) + (Get-Part $built 'search' 4)
+    Invoke-Steps ("$sized;stretch:$x,200;stretch:150,300;drag:$x,300,$($x + 40),300;layout:plain;drag:$($x + 40),300,$x,300,alt;layout:held;" +
+        "drag:150,$y1,150,$y1,alt;layout:clicked;drag:150,$y1,150,$($y2 - 3),alt;layout:level;drag:$x,200,$x,200,alt;layout:pressed;" +
+        "drag:$x,200,$($x + 1),200,alt;layout:nudged;stretch:$x,200;drag:$x,200,$($x - 30),200,alt;layout:stretch;drag:150,300,150,400,alt") -Settings $resize
+    $plain = Get-Said 'plain'; $held = Get-Said 'held'; $clicked = Get-Said 'clicked'; $level = Get-Said 'level'
+    $pressed = Get-Said 'pressed'; $nudged = Get-Said 'nudged'; $stretch = Get-Said 'stretch'
+    Assert-Logged 'with no crossing, Alt would move the whole line' "stretch at $x,200 = $($x - 1),0,3,$high`$"
+    Assert-Logged 'away from a line it would move nothing' 'stretch at 150,300 = none$'
+    Assert-Logged 'at a crossing it would move the stretch alone' "stretch at $x,200 = $($x - 1),0,3,$y2`$"
+    Assert-Same 'a plain drag moves the line' (Get-Part $plain 'explorer' 3) ($x + 40)
+    Assert-Differ 'and shares the change with the pane beyond' (Get-Part $plain 'claude' 3) (Get-Part $built 'claude' 3)
+    Assert-Same 'a drag with Alt moves the line' (Get-Part $held 'explorer' 3) $x
+    Assert-Same 'and leaves the pane beyond as it was' (Get-Part $held 'claude' 3) (Get-Part $plain 'claude' 3)
+    Assert-Same 'a click with Alt changes nothing' $clicked $held
+    Assert-Same 'a line snaps level with the one across' (Get-Part $level 'search' 2) (Get-Part $level 'terminal' 2)
+    Assert-Same 'a click with Alt at a crossing regroups nothing' $pressed $level
+    Assert-Same 'nor does a drag of one point' $nudged $level
+    Assert-Same 'a stretch moves by itself' (Get-Part $stretch 'explorer' 3) ($x - 30)
+    Assert-Same 'the pane below it keeps its width' (Get-Part $stretch 'search' 3) $x
+    Assert-Same 'and the one beside that stays where it was' (Get-Part $stretch 'terminal' 1) (Get-Part $level 'terminal' 1)
+    Assert-Same 'the panes are regrouped round the stretch' (Get-Shape $stretch) 'column(row(explorer+sourceControl, gitGraph), row(search, terminal, claude))'
+    Assert-Logged 'a drag that begins away from a line is no drag' 'drag 150,300,150,400,alt: there is no line there$'
+    Invoke-Steps "$sized;layout:again" -Settings $resize
+    Assert-Same 'the sizes are there after a restart' (Get-Said 'again') $stretch
+    # The same with the real pointer and the real Alt key, which is what the
+    # steps above go round: the line beside the explorer back level with the
+    # one below it, the stretch under the explorer by itself, and a plain drag.
+    Invoke-Steps ("$sized;realhover:$($x - 30),200;wait:1.5;realdrag:$($x - 30),200,$($x - 2),200,alt;wait:2;layout:snapped;realdrag:150,$y2,150,$($y2 + 50),alt;wait:2;layout:regrouped;" +
+        "realdrag:$x,300,$($x + 20),300;wait:2;layout:plainly") -Settings $resize
+    $snapped = Get-Said 'snapped'; $regrouped = Get-Said 'regrouped'; $plainly = Get-Said 'plainly'
+    Assert-Absent 'the real pointer had the window to itself' 'real(drag|hover) .* nothing was pressed'
+    Assert-Logged 'the real Alt key held over a line shows its stretch, and let go stops showing it' "realhover $($x - 30),200: resting=False, with Alt=True, after=False`$"
+    Assert-Same 'dragged with the real Alt key held, a line snaps level' (Get-Part $snapped 'explorer' 3) $x
+    Assert-Same 'and regroups nothing where it has no crossing' (Get-Shape $snapped) (Get-Shape $stretch)
+    Assert-Same 'at a crossing it regroups the panes round its stretch' (Get-Shape $regrouped) (Get-Shape $built)
+    Assert-Same 'the stretch has moved' (Get-Part $regrouped 'explorer' 4) ($y2 + 50)
+    Assert-Same 'and the pane across from it has not' (Get-Part $regrouped 'gitGraph' 4) (Get-Part $snapped 'gitGraph' 4)
+    Assert-Same 'a plain drag with the real pointer moves the line' (Get-Part $plainly 'explorer' 3) ($x + 20)
+    Assert-Differ 'and shares the change with the pane beyond' (Get-Part $plainly 'claude' 3) (Get-Part $regrouped 'claude' 3)
 
     Write-Host 'pages'
     $page = "extension:page return [fixture.opened, document.getElementById('said').textContent, document.getElementById('picture').naturalWidth > 0, " +

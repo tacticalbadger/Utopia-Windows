@@ -3,8 +3,8 @@
 A code editor for Windows, written in C# (the app, WPF on .NET 10) and Rust
 (the core). It is the Windows edition of the Mac app
 ([ProjectUtopia](https://github.com/tacticalbadger/ProjectUtopia)) and
-carries the Mac app's version number: Utopia 0.3.4 for Windows does what
-Utopia 0.3.4 for the Mac does. The core is the Mac's own, built for Windows.
+carries the Mac app's version number: Utopia 0.3.5 for Windows does what
+Utopia 0.3.5 for the Mac does. The core is the Mac's own, built for Windows.
 
 ![The app's icon](app/Utopia/Icon/Utopia.png)
 
@@ -19,7 +19,9 @@ What makes it different from the editors it borrows from:
   Claude, problems, the debugger and every open file are all tabs. Drag a tab
   onto another group, onto an edge of a group to split it, onto an edge of
   the window, or right out of the window, where it becomes a window of its
-  own that takes more panes.
+  own that takes more panes. Drag the line between two groups to resize
+  them; hold `Alt` to move only the stretch of the line under the pointer
+  and leave the panes beyond it as they are.
 - **VS Code's themes and extensions.** Utopia reads VS Code's theme format
   directly, and runs VS Code extensions in an extension host of its own
   (which needs Node.js). The Extensions pane installs them from the Open VSX
@@ -133,6 +135,7 @@ Every shortcut can be changed in the Keyboard Shortcuts pane (`Ctrl+Alt+,`).
 | `Ctrl+Shift+P` | Command palette: every command, with its shortcut |
 | `Ctrl+Shift+F` | Find in files |
 | `Ctrl+\`, `Ctrl+Alt+\` | Split the active tab right, or down |
+| `Alt`-drag a line between panes | Resize only the panes at that stretch of the line (see below) |
 | `F12`, `Shift+F12` | Go to definition, find references |
 | `F2`, `Ctrl+.`, `Alt+Shift+F` | Rename, quick fix, format |
 | `Ctrl+Space` | Suggest completions |
@@ -141,6 +144,26 @@ Every shortcut can be changed in the Keyboard Shortcuts pane (`Ctrl+Alt+,`).
 | `` Ctrl+` ``, `` Ctrl+Shift+` `` | Show the terminal, new terminal |
 | `Ctrl+Alt+C`, `Ctrl+Alt+K` | Show Claude, send the selection to Claude |
 | `Ctrl+Alt+T` | Choose a theme, with live preview |
+
+### Resizing one pane at a time
+
+Dragging a line between panes moves the whole line, and the panes on each
+side share the change. Holding `Alt` changes only the panes that touch the
+line where you drag it:
+
+- Panes further away keep their size.
+- Where a line arrives at the dragged line from both sides at the same place
+  (a crossing), only the stretch on your side of the crossing moves. While
+  `Alt` is held over a line, the stretch that would move is drawn in the
+  accent colour, and it stays so for as long as it is dragged.
+- A line being `Alt`-dragged snaps level with a line across from it, which
+  makes a crossing. To make the Explorer wider than the pane below it,
+  `Alt`-drag the line between those two until it snaps level with the line
+  on the other side, then `Alt`-drag the line beside the Explorer.
+
+Panes are rectangles that fill the window, so at a crossing one of the two
+lines can be staggered, never both: staggering one makes the other move as a
+single line there.
 
 ## Building
 
@@ -165,11 +188,11 @@ The version is in `VERSION`; the build number is the commit count.
 | Where | What |
 | --- | --- |
 | `core\` | The Rust core, as in the Mac repository, with the few changes Windows needed |
-| `app\Utopia\` | The app: `MainWindow.cs` (the window), `Workspace.cs`, `Dock\` (panes), `Panes\`, `Editor\`, `Terminal\`, `Code\` (language servers), `Debug\`, `Extensions\`, `Alliance\`, `Updates\` |
+| `app\Utopia\` | The app: `MainWindow.cs` (the window), `Workspace.cs`, `Dock\` (panes, laid out by `Model\DockModel.cs` and `Model\DockResize.cs`, which need no window), `Panes\`, `Editor\`, `Terminal\`, `Code\` (language servers), `Debug\`, `Extensions\`, `Alliance\`, `Updates\` |
 | `app\Utopia.Tests\` | The .NET tests |
 | `Resources\exthost\` | The extension host, a Node program: the Mac's own files, with the few changes Windows needed |
 | `tools\` | Build, package, key and release scripts, and the installer's script |
-| `tools\e2e\` | Checks that run the real thing: `test-exthost.js` (the extension host, without the app) and `test-panes.ps1` (the window, the panes' menus, and what extensions show) |
+| `tools\e2e\` | Checks that run the real thing: `test-exthost.js` (the extension host, without the app) and `test-panes.ps1` (the window, the panes' menus, resizing panes, and what extensions show) |
 | `docs\release-notes\` | What each version's update window says |
 
 ## Checking a build without a person at the keyboard
