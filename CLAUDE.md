@@ -395,11 +395,33 @@ number was changed, which is all that changed in it: a test program built
 afresh asks about the firewall (Alliance's tests listen), and that question
 is the owner's to answer.
 
-The release is `v0.3.5` on this repository, made from the commit that says
-this. What was run of its packages, and whether 0.3.4 updated itself to it,
-is written here by the commit after it. The release before it is `v0.3.4`,
-published 2026-12-16 as build 4 from commit `94e9751`; what was checked of
-that one is in the notes of commit `1dca3f8`.
+The release is `v0.3.5` on this repository: **published 2026-12-22 as
+build 6**, from commit `9871871`, with the installer, the disc image and
+the archive for each processor, the feed and the checksums. `main` is ahead
+of it by this note and by one sentence of `docs\release-notes\0.3.5.md`,
+which was put right after the commit and before the feed was signed: the
+release's notes and the feed have the sentence as it is now, and the
+tagged commit has it as it was ("a pane is never made smaller than
+before", which could be read as saying that no pane shrinks).
+
+What was run of the packages, on the ARM64 PC they were built on: **all 67
+checks of `test-panes.ps1` on each package's folder**, the x64 one under
+Windows' emulation, with the real pointer and the Alt key in both. (For
+0.3.4 that check could only be run on the development build.) **The
+installers were not run**, as before: the owner's own copy is installed
+here under the same id, and a trial install would take over its entry.
+
+Every file on the release was compared with what was built (length and
+SHA-256), and the tag is on `9871871`. And **a copy of the published 0.3.4
+took the update**: on a trial folder, pointed at the published feed
+(`--updater-feed`, without which a run on a settings folder of its own
+looks for nothing), it found 0.3.5, and with Install Update pressed for it
+fetched and verified it, put it in its own place and started again as
+0.3.5 build 6. The clock stepped back seven minutes in the middle of that,
+as the log's times show, and nothing minded.
+
+The owner's installed copy will be offered 0.3.5 by its daily look, or from
+Help > Check for Updates.
 
 The owner still has to keep a copy of the update key:
 `tools\update-key.ps1 -Export <file>`, into a password manager, then
