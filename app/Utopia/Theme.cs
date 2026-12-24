@@ -106,10 +106,22 @@ internal sealed class ThemeManager
 
     public List<ThemeInfo> Catalog { get; private set; } = [];
     public Theme Current { get; private set; }
+    /// <summary>
+    /// How many times the catalog has been read, so that a reading begun
+    /// earlier cannot replace one made since.
+    /// </summary>
+    private int catalogReadings;
 
     private ThemeManager()
     {
         Current = new Theme("builtin:utopia-dark", "Utopia Dark", isDark: true, syntaxEnabled: true, []);
+        // The built-in themes are known at once. The ones extensions bring are
+        // read in the background: finding them means opening the manifest of
+        // every extension on this PC, VS Code's own among them, and a first
+        // read of those files can be held up for a long time in all (by
+        // software that checks files as they are opened, for one). Nothing at
+        // launch needs them, so the first window does not wait for them.
+        Catalog = Core.Try<List<ThemeInfo>>("theme.catalog") ?? [];
         ReloadCatalog();
         Apply();
         // Any change to the settings may change the colours or the fonts.
@@ -135,9 +147,27 @@ internal sealed class ThemeManager
         return [.. candidates.Where(c => Paths.IsDirectory(c.Path)).Select(c => (object)new { path = c.Path, source = c.Source })];
     }
 
+    /// <summary>
+    /// Reads the catalog again, without making the window's thread wait for
+    /// the files: which folders are there is asked on the other thread too.
+    /// <see cref="Notices.ThemeCatalogChanged"/> says when the list is another.
+    /// </summary>
     public void ReloadCatalog()
     {
-        Catalog = Core.Try<List<ThemeInfo>>("theme.catalog", new { dirs = ExtensionDirs() }) ?? [];
+        var reading = ++catalogReadings;
+        Core.Background(() =>
+        {
+            List<ThemeInfo>? themes;
+            try { themes = Core.Call<List<ThemeInfo>>("theme.catalog", new { dirs = ExtensionDirs() }); }
+            catch (Exception error) when (error is CoreFailure or JsonException) { return; }
+            Ui.Post(() =>
+            {
+                // A reading made since this one began has the newer list.
+                if (reading != catalogReadings || themes.SequenceEqual(Catalog)) return;
+                Catalog = themes;
+                Notices.PostThemeCatalogChanged();
+            });
+        });
     }
 
     /// <summary>The fonts tried for code, in order, when the settings name none: what Windows 11 has, then what every Windows has.</summary>

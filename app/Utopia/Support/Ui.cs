@@ -31,6 +31,7 @@ internal static class Ui
         timer.Tick += (_, _) =>
         {
             timer.Stop();
+            using var doing = Perf.Doing(work);
             work();
         };
         timer.Start();
@@ -41,7 +42,11 @@ internal static class Ui
     public static DispatcherTimer Every(double seconds, Action work)
     {
         var timer = new DispatcherTimer(DispatcherPriority.Normal, Dispatcher) { Interval = TimeSpan.FromSeconds(seconds) };
-        timer.Tick += (_, _) => work();
+        timer.Tick += (_, _) =>
+        {
+            using var doing = Perf.Doing(work);
+            work();
+        };
         timer.Start();
         return timer;
     }
@@ -166,16 +171,22 @@ internal sealed class Debouncer(double delay)
 internal static class Notices
 {
     public static event Action? ThemeChanged;
+    /// <summary>The list of themes on offer changed; the theme in use did not.</summary>
+    public static event Action? ThemeCatalogChanged;
     public static event Action? SettingsChanged;
     public static event Action? ExtensionsChanged;
+    /// <summary>What is known of the extensions on this PC was read again: a list of them draws again. Nothing that runs is restarted for it.</summary>
+    public static event Action? ExtensionListChanged;
     public static event Action? UpdateChanged;
     public static event Action? AllianceChanged;
     /// <summary>What a workspace's extensions offer to open changed.</summary>
     public static event Action<WorkspaceController>? ExtensionMenusChanged;
 
     public static void PostThemeChanged() => ThemeChanged?.Invoke();
+    public static void PostThemeCatalogChanged() => ThemeCatalogChanged?.Invoke();
     public static void PostSettingsChanged() => SettingsChanged?.Invoke();
     public static void PostExtensionsChanged() => ExtensionsChanged?.Invoke();
+    public static void PostExtensionListChanged() => ExtensionListChanged?.Invoke();
     public static void PostUpdateChanged() => UpdateChanged?.Invoke();
     public static void PostAllianceChanged() => AllianceChanged?.Invoke();
     public static void PostExtensionMenusChanged(WorkspaceController workspace) => ExtensionMenusChanged?.Invoke(workspace);

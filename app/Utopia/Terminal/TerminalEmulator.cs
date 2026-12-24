@@ -34,6 +34,13 @@ internal sealed class TermLine(int cols, int bg = -1)
         return cells;
     }
 
+    /// <summary>Makes the line blank again, to be used as a new one.</summary>
+    public void Clear(int bg)
+    {
+        Array.Fill(Cells, Cell.Blank(bg));
+        Wrapped = false;
+    }
+
     public void Resize(int cols)
     {
         if (cols == Cells.Length) return;
@@ -62,7 +69,11 @@ internal sealed class TerminalEmulator
 
     private List<TermLine> screen;
     private List<TermLine>? saved;
-    private readonly List<TermLine> scrollback = [];
+    // The lines that scrolled off the top, the oldest at scrollbackStart: a
+    // ring, so that a line is added and the oldest let go without any other
+    // being moved. A flood of output adds a line for every line printed.
+    private TermLine?[] scrollback = new TermLine?[256];
+    private int scrollbackStart, scrollbackCount;
 
     public int CursorX { get; private set; }
     public int CursorY { get; private set; }
@@ -118,14 +129,14 @@ internal sealed class TerminalEmulator
 
     // ----- What the view reads -----
 
-    public int ScrollbackCount => AltScreen ? 0 : scrollback.Count;
+    public int ScrollbackCount => AltScreen ? 0 : scrollbackCount;
 
     /// <summary>A line by its place: 0 to Rows-1 on the screen, negative for the lines that scrolled off the top.</summary>
     public TermLine? Line(int index)
     {
         if (index >= 0) return index < screen.Count ? screen[index] : null;
-        var at = scrollback.Count + index;
-        return !AltScreen && at >= 0 && at < scrollback.Count ? scrollback[at] : null;
+        var at = scrollbackCount + index;
+        return !AltScreen && at >= 0 && at < scrollbackCount ? scrollback[(scrollbackStart + at) % scrollback.Length] : null;
     }
 
     /// <summary>The text between two places, each a line (as for <see cref="Line"/>) and a column, the end not included.</summary>
@@ -201,10 +212,49 @@ internal sealed class TerminalEmulator
         ResetTabs();
     }
 
-    private void Push(TermLine line)
+    /// <summary>
+    /// Keeps a line that left the top of the screen, to scroll back to. When
+    /// there are as many as are kept, the oldest gives up its place and is
+    /// handed back, for whoever needs a line to use again.
+    /// </summary>
+    private TermLine? Push(TermLine line)
     {
-        scrollback.Add(line);
-        if (scrollback.Count > MaxScrollback) scrollback.RemoveRange(0, scrollback.Count - MaxScrollback);
+        if (scrollbackCount == scrollback.Length && scrollback.Length < MaxScrollback)
+        {
+            // Room for more: the ring is laid out again from its oldest line.
+            var larger = new TermLine?[Math.Min(MaxScrollback, scrollback.Length * 2)];
+            for (var i = 0; i < scrollbackCount; i++) larger[i] = scrollback[(scrollbackStart + i) % scrollback.Length];
+            scrollback = larger;
+            scrollbackStart = 0;
+        }
+        if (scrollbackCount < scrollback.Length)
+        {
+            scrollback[(scrollbackStart + scrollbackCount) % scrollback.Length] = line;
+            scrollbackCount++;
+            return null;
+        }
+        var oldest = scrollback[scrollbackStart];
+        scrollback[scrollbackStart] = line;
+        scrollbackStart = (scrollbackStart + 1) % scrollback.Length;
+        return oldest;
+    }
+
+    private void ForgetScrollback()
+    {
+        Array.Clear(scrollback);
+        scrollbackStart = scrollbackCount = 0;
+    }
+
+    /// <summary>
+    /// A blank line for the screen: one that has just left it for good, made
+    /// blank again, when there is one of the right width, and else a new one.
+    /// A program that prints without end then makes no new lines at all.
+    /// </summary>
+    private TermLine Fresh(TermLine? spare)
+    {
+        if (spare is null || spare.Cells.Length != Cols) return new TermLine(Cols, bg);
+        spare.Clear(bg);
+        return spare;
     }
 
     // ----- Reading what the program writes -----
@@ -619,7 +669,7 @@ internal sealed class TerminalEmulator
             saved = null;
         }
         screen = NewScreen();
-        scrollback.Clear();
+        ForgetScrollback();
         CursorX = CursorY = 0;
         ApplicationCursor = BracketedPaste = FocusEvents = MouseSgr = false;
         MouseMode = 0;
@@ -773,7 +823,7 @@ internal sealed class TerminalEmulator
                 for (var y = 0; y < Rows; y++) ClearLine(y);
                 break;
             case 3:
-                scrollback.Clear();
+                ForgetScrollback();
                 break;
         }
     }
@@ -816,8 +866,8 @@ internal sealed class TerminalEmulator
             var gone = screen[scrollTop];
             screen.RemoveAt(scrollTop);
             // Only what leaves the top of the whole main screen is kept to scroll back to.
-            if (scrollTop == 0 && !AltScreen) Push(gone);
-            screen.Insert(scrollBottom, new TermLine(Cols, bg));
+            var spare = scrollTop == 0 && !AltScreen ? Push(gone) : gone;
+            screen.Insert(scrollBottom, Fresh(spare));
         }
     }
 
@@ -826,8 +876,9 @@ internal sealed class TerminalEmulator
         count = Math.Min(count, scrollBottom - scrollTop + 1);
         for (var i = 0; i < count; i++)
         {
+            var gone = screen[scrollBottom];
             screen.RemoveAt(scrollBottom);
-            screen.Insert(scrollTop, new TermLine(Cols, bg));
+            screen.Insert(scrollTop, Fresh(gone));
         }
     }
 

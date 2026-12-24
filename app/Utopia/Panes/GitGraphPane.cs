@@ -169,6 +169,7 @@ internal sealed class GitGraphPane : Pane
         loadedOnce = true;
         var root = Workspace.GitRoot;
         var wip = Workspace.Git.Changed.Count > 0;
+        Perf.Count("graph read");
         Core.Async<GraphLog>("git.log", new { root, limit, wip }, (loadedLog, _) =>
         {
             loading = false;

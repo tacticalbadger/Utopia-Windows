@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Windows.Threading;
 
 namespace Utopia;
 
@@ -123,7 +124,15 @@ internal sealed class WorkspaceController : IDockHost
     private readonly Debouncer fileDebounce = new(0.3);
     private readonly Debouncer indexDebounce = new(2.0);
     private bool gitBusy;
-    private bool gitStale;
+    // What git is being asked for now: null when the panes are to be told whatever it says, else the paths that changed.
+    private List<string>? gitCause;
+    // Whether git is to be asked again once it has answered or rested, and for what.
+    private bool gitOwed;
+    private List<string>? owedCause;
+    private long gitAsked;
+    private long gitEnded;
+    private TimeSpan gitTook;
+    private DispatcherTimer? gitLater;
     public bool IsActive { get; private set; }
     private string? lastEditorGroup;
     public Dictionary<string, List<int>> Breakpoints { get; set; }
@@ -193,16 +202,23 @@ internal sealed class WorkspaceController : IDockHost
             ?? DockLayout.Standard(isRepo);
         Prune(root);
         Dock = new DockView(new DockLayout(root)) { Host = this };
-        Dock.Rebuild();
-        foreach (var saved in record.Floats)
+        // The files that were open are read on another thread, and shown as
+        // each has been read: putting a workspace back never waits for one.
+        EditorPane.ReadsLater = true;
+        try
         {
-            var layout = saved.Layout.Copy();
-            Prune(layout);
-            if (new DockLayout(layout).AllTabs.Count == 0) continue;
-            var frame = Frames.Parse(saved.Frame) ?? new Rect(200, 200, 720, 520);
-            if (frame.Width < 200 || frame.Height < 150) frame = new Rect(200, 200, 720, 520);
-            Floats.Add(new FloatingDock(this, layout, frame));
+            Dock.Rebuild();
+            foreach (var saved in record.Floats)
+            {
+                var layout = saved.Layout.Copy();
+                Prune(layout);
+                if (new DockLayout(layout).AllTabs.Count == 0) continue;
+                var frame = Frames.Parse(saved.Frame) ?? new Rect(200, 200, 720, 520);
+                if (frame.Width < 200 || frame.Height < 150) frame = new Rect(200, 200, 720, 520);
+                Floats.Add(new FloatingDock(this, layout, frame));
+            }
         }
+        finally { EditorPane.ReadsLater = false; }
     }
 
     /// <summary>
@@ -482,22 +498,23 @@ internal sealed class WorkspaceController : IDockHost
 
     private void DiskChanged(List<string> paths)
     {
+        // Of what git keeps for itself, only the files that say where the repository stands.
         var relevant = paths.Where(p =>
-        {
-            var at = p.IndexOf("\\.git\\", Paths.Comparison);
-            if (at < 0) return !p.EndsWith("\\.git", Paths.Comparison);
-            var rest = p[(at + 6)..].Replace('\\', '/');
-            return rest is "HEAD" or "index" or "MERGE_HEAD" or "ORIG_HEAD" || rest.StartsWith("refs/", StringComparison.Ordinal);
-        }).ToList();
+            p.Contains("\\.git\\", Paths.Comparison) ? GitChanges.IsGitsOwn(p) : !p.EndsWith("\\.git", Paths.Comparison)).ToList();
         if (relevant.Count == 0) return;
         foreach (var path in relevant) pendingPaths.Add(path);
         fileDebounce.Call(() =>
         {
             var changed = pendingPaths.ToList();
             pendingPaths.Clear();
-            foreach (var pane in panes.Values.ToList()) pane.FilesChanged(changed);
+            Perf.Count("file batches");
+            // More than a pane can usefully be told of one by one: each is told
+            // that anything may have changed, as when the workspace comes on
+            // screen, and looks for itself.
+            IReadOnlyList<string> told = changed.Count > GitChanges.MostPaths ? [] : changed;
+            foreach (var pane in panes.Values.ToList()) pane.FilesChanged(told);
             foreach (var listener in diskListeners.ToList()) listener(changed);
-            RefreshGit();
+            RefreshGitAfter(changed);
             indexDebounce.Call(Reindex);
         });
     }
@@ -517,25 +534,85 @@ internal sealed class WorkspaceController : IDockHost
         });
     }
 
-    public void RefreshGit()
+    /// <summary>Asks git how things stand, and tells every pane what it says.</summary>
+    public void RefreshGit() => ReadGit(null);
+
+    /// <summary>
+    /// Files changed on disk: git is asked how things stand, and the panes
+    /// are told only if it says something new, or if the files are ones it
+    /// lists (see <see cref="GitChanges"/>). While files go on changing
+    /// git is given a rest between askings, twice as long as its last
+    /// answer took, so that a long build does not keep it running.
+    /// </summary>
+    private void RefreshGitAfter(List<string> changed) => ReadGit(changed.Any(GitChanges.IsGitsOwn) ? null : changed);
+
+    /// <summary>Git is to be asked again, for this as well as for whatever it was already owed for. Null, "tell the panes whatever it says", wins.</summary>
+    private void Owe(List<string>? cause)
+    {
+        if (!gitOwed) owedCause = cause;
+        else if (owedCause is null || cause is null) owedCause = null;
+        else owedCause = owedCause.Count + cause.Count > GitChanges.MostPaths ? [] : [.. owedCause, .. cause];
+        gitOwed = true;
+    }
+
+    private List<string>? TakeOwed()
+    {
+        var cause = owedCause;
+        gitOwed = false;
+        owedCause = null;
+        return cause;
+    }
+
+    private void ReadGit(List<string>? cause)
     {
         if (gitBusy)
         {
-            gitStale = true;
+            Owe(cause);
             return;
         }
+        // Asked because files changed, git has its rest first. Asked outright, it has none.
+        if (cause is not null && gitEnded != 0)
+        {
+            var rest = TimeSpan.FromSeconds(Math.Clamp(gitTook.TotalSeconds * 2, 0.25, 10));
+            var since = System.Diagnostics.Stopwatch.GetElapsedTime(gitEnded);
+            if (since < rest)
+            {
+                Owe(cause);
+                gitLater ??= Ui.After((rest - since).TotalSeconds, () =>
+                {
+                    gitLater = null;
+                    if (gitOwed) ReadGit(TakeOwed());
+                });
+                return;
+            }
+        }
+        // Whatever was owed is asked for with this.
+        if (gitOwed)
+        {
+            Owe(cause);
+            cause = TakeOwed();
+        }
         gitBusy = true;
+        gitCause = cause;
+        gitAsked = System.Diagnostics.Stopwatch.GetTimestamp();
+        Perf.Count("git status");
         Core.Async<GitStatus>("git.status", new { root = Path }, (status, _) =>
         {
             gitBusy = false;
-            Git = status ?? GitStatus.None;
-            foreach (var pane in panes.Values.ToList()) pane.GitChanged();
-            Window?.WorkspaceUpdated(this);
-            if (gitStale)
+            gitEnded = System.Diagnostics.Stopwatch.GetTimestamp();
+            gitTook = System.Diagnostics.Stopwatch.GetElapsedTime(gitAsked, gitEnded);
+            var said = status ?? GitStatus.None;
+            var asked = gitCause;
+            var news = asked is null || !GitChanges.Same(Git, said) || GitChanges.Touches(said, asked, Path);
+            Git = said;
+            if (news)
             {
-                gitStale = false;
-                RefreshGit();
+                Perf.Count("git told");
+                foreach (var pane in panes.Values.ToList()) pane.GitChanged();
+                Window?.WorkspaceUpdated(this);
             }
+            // What came while git was answering. A timer already waiting will ask for it.
+            if (gitOwed && gitLater is null) ReadGit(TakeOwed());
         });
     }
 

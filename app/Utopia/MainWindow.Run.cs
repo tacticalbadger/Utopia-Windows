@@ -77,6 +77,12 @@ internal sealed partial class MainWindowController
                 if (ThemeManager.Shared.Catalog.FirstOrDefault(theme => theme.Id == arg || theme.Name == arg) is { } theme) ThemeManager.Shared.Select(theme);
                 else Say($"no theme named {arg}");
                 break;
+            case "themes":
+                // "themes:label" says the names of the themes on offer.
+                // And how many the chooser lists, if it is open: it follows the list.
+                Say($"themes[{arg}] {string.Join(" | ", ThemeManager.Shared.Catalog.Select(theme => theme.Name))}"
+                    + (palette.Purpose == "themes" ? $" (the chooser lists {palette.Items.Count})" : ""));
+                break;
             case "colors": State.Update(settings => settings.Overrides.Enabled = arg == "on"); break;
             case "bar": State.Update(settings => settings.WorkspaceBar = arg); break;
             case "palette":
@@ -201,7 +207,13 @@ internal sealed partial class MainWindowController
                     var host = ws.ExtensionHost;
                     Say($"extension host running={host.IsRunning} commands=[{string.Join(", ", host.Commands.Select(command => command.Id))}] "
                         + $"status=[{string.Join(", ", host.StatusItems.Values.Select(item => item.Text))}]");
-                    if (arg.StartsWith("run ", StringComparison.Ordinal)) host.Run(arg[4..]);
+                    // "exthost:run fixture.flood 120 400000 0" runs a command, with numbers for it.
+                    if (arg.StartsWith("run ", StringComparison.Ordinal))
+                    {
+                        var words = arg[4..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        var numbers = new JsonArray([.. words.Skip(1).Select(Number).OfType<double>().Select(number => (JsonNode)JsonValue.Create(number))]);
+                        if (words.Length > 0) host.Run(words[0], numbers.Count > 0 ? numbers : null);
+                    }
                 }
                 break;
             case "output":
@@ -239,6 +251,47 @@ internal sealed partial class MainWindowController
                 if (FirstTerminal(ws) is { } typedInto) typedInto.Type(arg.Replace("\\n", "\r"));
                 else Say("no terminal is open");
                 break;
+            case "memory":
+            {
+                // "memory:label" tidies the memory up and says what is still held: the app's
+                // own objects, what Windows counts for the whole program, and the panes
+                // of each kind. After tabs are opened and closed, none should be left over.
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                using var program = System.Diagnostics.Process.GetCurrentProcess();
+                Say(string.Create(CultureInfo.InvariantCulture,
+                    $"memory[{arg}] managed={GC.GetTotalMemory(false) / 1048576.0:0.0} MB private={program.PrivateMemorySize64 / 1048576.0:0.0} MB panes: {Pane.Alive()}"));
+                break;
+            }
+            case "termtypeall":
+            {
+                // As "termtype", at the prompt of every terminal of the workspace: for several printing at once.
+                var all = ws?.AllTabs.Where(tab => tab.Kind == PaneKind.Terminal).Select(ws.ExistingPane).OfType<TerminalPane>().ToList() ?? [];
+                foreach (var each in all) each.Type(arg.Replace("\\n", "\r"));
+                Say($"typed into {all.Count} terminals");
+                break;
+            }
+            case "termpaste":
+            {
+                // "termpaste:N" pastes N kilobytes of text at the prompt of the first terminal,
+                // and says how long the window's thread was kept by it.
+                if (FirstTerminal(ws) is { } pastedInto && Number(arg) is { } kilobytes)
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    pastedInto.Terminal.Paste(new string('x', (int)(kilobytes * 1024)));
+                    Say($"termpaste {arg} KB took {watch.ElapsedMilliseconds} ms");
+                }
+                break;
+            }
+            case "termstats":
+            {
+                // "termstats:label" says what the terminals have cost the window's thread
+                // since this was last asked, and how promptly that thread answered.
+                var (asked, mean, slowest) = Perf.TakeAnswers();
+                Say(string.Create(CultureInfo.InvariantCulture, $"termstats[{arg}] {Terminal.TerminalStats.Take()} answers={asked} mean={mean:0.0} ms slowest={slowest:0} ms"));
+                break;
+            }
             case "termtext":
                 // What the workspace's first terminal shows, to a file, or to the log.
                 if (FirstTerminal(ws) is { } read)
@@ -284,6 +337,31 @@ internal sealed partial class MainWindowController
                     ws.Dock.UpdateLayout();
                     Say($"drag {arg}: {(dragged ? "done" : "there is no line there")}");
                 }
+                break;
+            }
+            case "expand":
+                // "expand:core/src" opens a folder in the explorer, and those that lead to it.
+                if (ws is not null) (ws.PaneFor(PaneRef.Tool(PaneKind.Explorer)) as ExplorerPane)?.Open(Paths.Join(ws.Path, arg));
+                break;
+            case "waits":
+            {
+                // "waits:label" says how many times the window was kept waiting for a
+                // fifth of a second or more since the last time this was asked, and
+                // the longest of them. Each is in the log too, as "ui: kept waiting".
+                var (count, longest) = Perf.TakeWaits();
+                Say($"waits[{arg}] count={count} longest={longest} ms");
+                // And how often the things that cost were done meanwhile.
+                Say($"did[{arg}] {Perf.TakeCounts()}");
+                break;
+            }
+            case "idle":
+            {
+                // "idle:label" says how long work waited that is left for when the
+                // window's thread has nothing else to do (an editor goes to its line
+                // so, once it has been laid out). A flood must not keep it waiting.
+                var asked = System.Diagnostics.Stopwatch.GetTimestamp();
+                Ui.Idle(() => Say(string.Create(CultureInfo.InvariantCulture,
+                    $"idle[{arg}] came after {System.Diagnostics.Stopwatch.GetElapsedTime(asked).TotalMilliseconds:0} ms")));
                 break;
             }
             case "realdrag":
@@ -817,8 +895,9 @@ internal sealed partial class MainWindowController
     /// in the first one on screen, and logs its result (<c>@file</c> reads the script from a file),
     /// <c>extension:state</c> logs the panes, <c>extension:close</c> closes the
     /// pane in use, <c>extension:restart</c> restarts the extensions,
-    /// <c>extension:borrow &lt;id&gt;</c> switches on one of VS Code's, and
-    /// <c>extension:open &lt;id&gt;</c> opens what one is for.
+    /// <c>extension:borrow &lt;id&gt;</c> switches on one of VS Code's,
+    /// <c>extension:open &lt;id&gt;</c> opens what one is for, and
+    /// <c>extension:installed &lt;label&gt;</c> says which Utopia has itself, as last read.
     /// </summary>
     private static void ExtensionStep(WorkspaceController ws, string arg)
     {
@@ -850,6 +929,7 @@ internal sealed partial class MainWindowController
                 break;
             case "restart": ws.ExtensionHost.Restart(); break;
             case "borrow": ExtensionCatalog.SetBorrowed(rest, on: true); break;
+            case "installed": Say($"installed[{rest}] {string.Join(" | ", ExtensionCatalog.Installed().Select(ext => ext.Id))}"); break;
             case "open": Say($"open {rest}: {views.Open(rest)}"); break;
             case "state":
                 Say("state " + string.Join(" ", ws.Docks.SelectMany(dock => dock.Model.Groups).Select(group =>

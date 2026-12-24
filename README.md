@@ -3,8 +3,8 @@
 A code editor for Windows, written in C# (the app, WPF on .NET 10) and Rust
 (the core). It is the Windows edition of the Mac app
 ([ProjectUtopia](https://github.com/tacticalbadger/ProjectUtopia)) and
-carries the Mac app's version number: Utopia 0.3.5 for Windows does what
-Utopia 0.3.5 for the Mac does. The core is the Mac's own, built for Windows.
+carries the Mac app's version number: Utopia 0.3.6 for Windows does what
+Utopia 0.3.6 for the Mac does. The core is the Mac's own, built for Windows.
 
 ![The app's icon](app/Utopia/Icon/Utopia.png)
 
@@ -192,7 +192,7 @@ The version is in `VERSION`; the build number is the commit count.
 | `app\Utopia.Tests\` | The .NET tests |
 | `Resources\exthost\` | The extension host, a Node program: the Mac's own files, with the few changes Windows needed |
 | `tools\` | Build, package, key and release scripts, and the installer's script |
-| `tools\e2e\` | Checks that run the real thing: `test-exthost.js` (the extension host, without the app) and `test-panes.ps1` (the window, the panes' menus, resizing panes, and what extensions show) |
+| `tools\e2e\` | Checks that run the real thing: `test-exthost.js` (the extension host, without the app) and `test-panes.ps1` (the window and how soon it opens, the panes' menus, resizing panes, a terminal and the window under load, and what extensions show) |
 | `docs\release-notes\` | What each version's update window says |
 
 ## Checking a build without a person at the keyboard
@@ -204,6 +204,11 @@ them out after launch, for example
 it leaves yours alone. The steps are the Mac's, listed in
 `app\Utopia\MainWindow.Run.cs`, with `alliance:` steps for two copies that
 form an alliance on one PC (`UTOPIA_ALLIANCE_PORT` gives them a port).
+
+How long the start took, and what kept the window waiting whenever it took
+a fifth of a second or more to answer, are in the log
+(`%LOCALAPPDATA%\Utopia\utopia.log`, or `utopia.log` in the settings folder
+of such a run) as lines that begin `start:` and `ui: kept waiting`.
 
 ## Licence
 

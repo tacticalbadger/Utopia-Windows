@@ -12,6 +12,7 @@ internal sealed class ExtensionSettings
 
     public static string UserFile => Path.Combine(AppPaths.SupportDirectory, "extension-settings.json");
 
+    /// <summary>What was read of each file. Read on more than one thread: the extension host reads its settings before it starts, off the window's.</summary>
     private readonly Dictionary<string, (DateTime Modified, JsonObject Value)> cache = new(Paths.Comparer);
 
     /// <summary>A settings file as an object. The files may hold comments and trailing commas; the core strips them.</summary>
@@ -37,9 +38,12 @@ internal sealed class ExtensionSettings
             modified = File.GetLastWriteTimeUtc(path);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return []; }
-        if (cache.TryGetValue(path, out var known) && known.Modified == modified) return known.Value;
+        lock (cache)
+        {
+            if (cache.TryGetValue(path, out var known) && known.Modified == modified) return known.Value;
+        }
         var nested = Nest(Parse(path) ?? []);
-        cache[path] = (modified, nested);
+        lock (cache) cache[path] = (modified, nested);
         return nested;
     }
 
@@ -111,7 +115,7 @@ internal sealed class ExtensionSettings
         {
             Log.Error("settings: extension-settings.json could not be written", error);
         }
-        cache.Remove(path);
+        lock (cache) cache.Remove(path);
     }
 
     /// <summary>The value at a dotted section, or everything when there is none.</summary>

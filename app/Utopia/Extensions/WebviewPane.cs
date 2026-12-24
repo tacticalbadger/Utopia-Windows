@@ -286,7 +286,11 @@ internal sealed class WebviewPane : Pane
         view.WebResourceRequested += Asked;
         view.WebMessageReceived += (_, e) => Heard(e.WebMessageAsJson);
         view.NavigationStarting += Leaving;
-        view.DOMContentLoaded += (_, _) => DressPlainPage(view);
+        view.DOMContentLoaded += (_, _) =>
+        {
+            Perf.SayOnce("a page of an extension's was shown");
+            DressPlainPage(view);
+        };
         view.NewWindowRequested += (_, e) =>
         {
             e.Handled = true;

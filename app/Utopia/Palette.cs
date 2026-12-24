@@ -37,6 +37,9 @@ internal sealed class PaletteController
     private Func<string, List<PaletteItem>>? provider;
     private Action<string, Action<List<PaletteItem>>>? search;
     private int searchStamp;
+    // A search has been asked for and has not answered; and Return was pressed meanwhile.
+    private bool searching;
+    private bool chosenEarly;
     private Action? onCancel;
     private IInputElement? previousFocus;
     /// <summary>Gives the keyboard to the pane in use, when it was with nothing that can be given it back.</summary>
@@ -44,6 +47,9 @@ internal sealed class PaletteController
     private bool settingText;
 
     public bool IsVisible => backdrop is not null;
+
+    /// <summary>What the list is of, said by whoever showed it and forgotten when it goes: "themes".</summary>
+    public string? Purpose { get; set; }
 
     public PaletteController()
     {
@@ -145,6 +151,7 @@ internal sealed class PaletteController
     {
         if (backdrop is not { } back) return;
         backdrop = null;
+        Purpose = null;
         (back.Parent as Panel)?.Children.Remove(back);
         back.Children.Clear();
         // Before the keyboard goes back to where it was: that may be a page.
@@ -152,6 +159,8 @@ internal sealed class PaletteController
         provider = null;
         search = null;
         searchStamp++;
+        searching = false;
+        chosenEarly = false;
         items = [];
         var cancel = onCancel;
         onCancel = null;
@@ -173,6 +182,19 @@ internal sealed class PaletteController
         field.Text = text;
     }
 
+    /// <summary>
+    /// Lists again for what is typed, because what there is to list has
+    /// changed. The row that was chosen stays chosen if it is still there.
+    /// </summary>
+    public void Reload()
+    {
+        if (!IsVisible) return;
+        var chosen = list.SelectedIndex >= 0 && list.SelectedIndex < items.Count ? items[list.SelectedIndex].Title : null;
+        Refresh();
+        var again = chosen is null ? -1 : items.FindIndex(item => item.Title == chosen);
+        if (again > 0) list.Select(again, reveal: true, tell: false);
+    }
+
     /// <summary>What the list shows now, for checks.</summary>
     public IReadOnlyList<PaletteItem> Items => items;
 
@@ -185,10 +207,19 @@ internal sealed class PaletteController
         {
             searchStamp++;
             var stamp = searchStamp;
+            searching = true;
             search(field.Text, found =>
             {
                 if (searchStamp != stamp || !IsVisible) return;
+                searching = false;
                 Fill(found);
+                // Return pressed before the list for what was typed had come
+                // chooses from that list, not from the one it replaced.
+                if (chosenEarly)
+                {
+                    chosenEarly = false;
+                    Run(list.SelectedIndex);
+                }
             });
             return;
         }
@@ -245,7 +276,24 @@ internal sealed class PaletteController
         {
             case Key.Down: Move(1); break;
             case Key.Up: Move(-1); break;
-            case Key.Enter: Run(list.SelectedIndex); break;
+            case Key.Enter:
+                if (!searching)
+                {
+                    Run(list.SelectedIndex);
+                    break;
+                }
+                // The list for what was typed is still being found: Return
+                // chooses from it when it comes, or from what is shown if
+                // it has not come in two seconds.
+                chosenEarly = true;
+                var stamp = searchStamp;
+                Ui.After(2, () =>
+                {
+                    if (!chosenEarly || searchStamp != stamp || !IsVisible) return;
+                    chosenEarly = false;
+                    Run(list.SelectedIndex);
+                });
+                break;
             case Key.Escape: Dismiss(cancelled: true); break;
             case Key.PageUp: Move(-MaxRows); break;
             case Key.PageDown: Move(MaxRows); break;

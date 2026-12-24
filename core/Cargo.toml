@@ -1,6 +1,6 @@
 [package]
 name = "utopia-core"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 description = "Utopia's core: file tree, search, git, syntax highlighting and themes"
 publish = false

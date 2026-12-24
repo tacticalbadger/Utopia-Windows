@@ -89,6 +89,10 @@ internal sealed partial class MainWindowController
         Window.Content = root;
 
         Notices.ThemeChanged += ThemeChanged;
+        Notices.ThemeCatalogChanged += () =>
+        {
+            if (palette.Purpose == "themes") palette.Reload();
+        };
         Notices.SettingsChanged += SettingsChanged;
         Notices.ExtensionsChanged += ExtensionsChanged;
         Notices.UpdateChanged += RefreshStatus;
@@ -381,6 +385,9 @@ internal sealed partial class MainWindowController
 
     private void Restore()
     {
+        // What was open is put back a moment after the window appears. Something
+        // opened in that moment, by a second start of the app, stays in front.
+        if (Current is not null) return;
         var wanted = State.File.Active;
         if (wanted is not null && Records.Any(record => record.Id == wanted && record.IsOpen)) SwitchTo(wanted);
         else if (OpenRecords.FirstOrDefault() is { } first) SwitchTo(first.Id);
@@ -815,7 +822,9 @@ internal sealed partial class MainWindowController
             ShowWorkspaceSwitcher();
             return;
         }
-        palette.Show(root, "Open a file by name  (add :42 to go to a line)", query =>
+        // The files are looked for off the window's thread: in a folder of
+        // tens of thousands each key otherwise waited for the looking.
+        palette.ShowAsync(root, "Open a file by name  (add :42 to go to a line)", (query, found) =>
         {
             var text = query;
             int? line = null;
@@ -827,21 +836,22 @@ internal sealed partial class MainWindowController
             }
             if (text.Length == 0)
             {
-                return [.. ws.AllTabs.Where(tab => tab.Kind == PaneKind.Editor).Select(tab =>
+                found([.. ws.AllTabs.Where(tab => tab.Kind == PaneKind.Editor).Select(tab =>
                 {
                     var relative = Paths.Relative(tab.Id, ws.Path);
                     var slash = relative.LastIndexOf('/');
                     return new PaletteItem(Paths.Name(tab.Id), slash < 0 ? "" : relative[..slash], Icons.ForFile(tab.Id, false),
                         () => ws.OpenFile(tab.Id, line), hint: "open");
-                })];
+                })]);
+                return;
             }
-            var hits = Core.Try<List<FileHit>>("files.query", new { root = ws.Path, query = text, limit = 60 }) ?? [];
-            return [.. hits.Select(hit =>
-            {
-                var slash = hit.Path.LastIndexOf('/');
-                return new PaletteItem(slash < 0 ? hit.Path : hit.Path[(slash + 1)..], slash < 0 ? "" : hit.Path[..slash], Icons.ForFile(hit.Path, false),
-                    () => ws.OpenFile(Paths.Join(ws.Path, hit.Path), line));
-            })];
+            Core.Async<List<FileHit>>("files.query", new { root = ws.Path, query = text, limit = 60 }, (hits, _) =>
+                found([.. (hits ?? []).Select(hit =>
+                {
+                    var slash = hit.Path.LastIndexOf('/');
+                    return new PaletteItem(slash < 0 ? hit.Path : hit.Path[(slash + 1)..], slash < 0 ? "" : hit.Path[..slash], Icons.ForFile(hit.Path, false),
+                        () => ws.OpenFile(Paths.Join(ws.Path, hit.Path), line));
+                })]));
         });
     }
 
@@ -922,15 +932,18 @@ internal sealed partial class MainWindowController
 
     public void ShowThemePicker()
     {
+        // The list is shown as it is known and read again meanwhile, off this
+        // thread: an extension VS Code has installed since brings its themes
+        // a moment later, and the list follows (see the constructor).
         ThemeManager.Shared.ReloadCatalog();
-        var themes = ThemeManager.Shared.Catalog;
         var currentId = State.Settings.ThemeId;
         palette.Show(root, "Choose a theme  (↑ ↓ to preview)", query =>
-            [.. themes.Where(theme => Fuzzy.Matches(query, theme.Name)).Select(theme =>
+            [.. ThemeManager.Shared.Catalog.Where(theme => Fuzzy.Matches(query, theme.Name)).Select(theme =>
                 new PaletteItem(theme.Name, theme.Source, theme.Kind == "light" ? Icons.Sun : Icons.Moon,
                     () => ThemeManager.Shared.Select(theme), hint: theme.Id == currentId ? "current" : "",
                     preview: () => ThemeManager.Shared.Preview(theme)))],
             onCancel: ThemeManager.Shared.Apply);
+        palette.Purpose = "themes";
     }
 
     // ----- Window -----

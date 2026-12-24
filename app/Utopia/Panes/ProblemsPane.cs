@@ -139,8 +139,11 @@ internal sealed class OutputPane : Pane
     private readonly ComboBox picker = new() { FontFamily = Ui.Font, FontSize = 11.5, MinWidth = 160, MaxWidth = 260, Height = 26 };
     private readonly TextEditor text = DiffView.Make();
     private string channel = "";
-    private int shownLength;
+    // The span of the channel's text that is on show, as the store counts it.
+    private long shownStart;
+    private long shownEnd;
     private bool filling;
+    private bool changePending;
 
     public OutputPane(WorkspaceController workspace, PaneRef pane) : base(workspace, pane)
     {
@@ -206,28 +209,41 @@ internal sealed class OutputPane : Pane
         Show(full: true);
     }
 
+    /// <summary>
+    /// Something was printed. A program that prints a thousand lines says
+    /// so a thousand times: they are shown together, a moment later.
+    /// </summary>
     private void Changed(string name)
     {
-        var order = Workspace.Intelligence.Output.Order;
-        if (!order.Contains(channel) || !picker.Items.OfType<string>().SequenceEqual(order)) ReloadChannels();
-        else if (name == channel) Show(full: false);
+        if (changePending) return;
+        changePending = true;
+        Ui.After(0.05, () =>
+        {
+            changePending = false;
+            var order = Workspace.Intelligence.Output.Order;
+            if (!order.Contains(channel) || !picker.Items.OfType<string>().SequenceEqual(order)) ReloadChannels();
+            else Show(full: false);
+        });
     }
 
     private void Show(bool full)
     {
-        var contents = Workspace.Intelligence.Output.Contents(channel);
+        var output = Workspace.Intelligence.Output;
+        var (start, end) = output.Span(channel);
         var document = text.Document;
         var atEnd = text.VerticalOffset + text.ViewportHeight >= text.ExtentHeight - 30;
-        if (!full && contents.Length >= shownLength && document.TextLength == shownLength)
+        if (!full && start >= shownStart && start <= shownEnd && end >= shownEnd && document.TextLength == shownEnd - shownStart)
         {
-            // Only what is new is added, so long logs stay quick.
-            document.Insert(document.TextLength, contents[shownLength..]);
+            // Only what is new is added, and what the store let go of is
+            // let go of here, so long logs stay quick.
+            if (start > shownStart) document.Remove(0, (int)(start - shownStart));
+            if (end > shownEnd) document.Insert(document.TextLength, output.From(channel, shownEnd));
         }
         else
         {
-            document.Text = contents;
+            document.Text = output.Contents(channel);
         }
-        shownLength = contents.Length;
+        (shownStart, shownEnd) = (start, end);
         if (atEnd || full) text.ScrollToEnd();
     }
 }

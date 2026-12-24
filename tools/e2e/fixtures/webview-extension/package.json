@@ -11,7 +11,9 @@
       { "command": "fixture.open", "title": "Open Fixture" },
       { "command": "fixture.diff", "title": "Show a Diff", "category": "Fixture" },
       { "command": "fixture.closeDiff", "title": "Close the Diff", "category": "Fixture", "enablement": "fixture.diffOpen" },
-      { "command": "fixture.hidden", "title": "Never in the Palette" }
+      { "command": "fixture.hidden", "title": "Never in the Palette" },
+      { "command": "fixture.flood", "title": "Flood", "category": "Fixture" },
+      { "command": "fixture.problems", "title": "Problems", "category": "Fixture" }
     ],
     "menus": {
       "editor/title": [
@@ -20,6 +22,8 @@
       ],
       "commandPalette": [
         { "command": "fixture.hidden", "when": "false" },
+        { "command": "fixture.flood", "when": "false" },
+        { "command": "fixture.problems", "when": "false" },
         { "command": "fixture.diff", "when": "shellExecutionSupported && !virtualWorkspace && !inDebugMode" }
       ]
     },

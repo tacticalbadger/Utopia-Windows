@@ -58,8 +58,28 @@ public partial class App : Application
         };
     }
 
+    /// <summary>The clock that times the start is started here, before anything of the app is read: see Perf.</summary>
+    public App()
+    {
+        Perf.Begin();
+        // While this thread reads how Windows' controls look, which takes it
+        // a while, another reads the settings and loads the core: the first
+        // window needs both, and neither needs this thread.
+        Task.Run(() =>
+        {
+            try
+            {
+                _ = AppState.Shared;
+                Core.Try<List<ThemeInfo>>("theme.catalog");
+            }
+            // Whatever is wrong is met again, and said, where the app asks in earnest.
+            catch (Exception error) when (error is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException or TypeInitializationException) { }
+        });
+    }
+
     protected override void OnStartup(StartupEventArgs e)
     {
+        Perf.Mark("the look of Windows");
         base.OnStartup(e);
 
         // Logged, not swallowed: the app still stops, and the log says why.
@@ -81,7 +101,8 @@ public partial class App : Application
         }
         Log.Info($"Utopia {VersionText}");
 
-        var paths = e.Args.Where(argument => !argument.StartsWith('-')).ToArray();
+        // An empty argument names nothing (and asked for as a path it stopped a second copy with an error).
+        var paths = e.Args.Where(argument => argument.Length > 0 && !argument.StartsWith('-')).ToArray();
         // One copy per settings folder. A second one hands over what it was asked to open.
         instance = SingleInstance.Claim(AppPaths.SupportDirectory, args => Dispatcher.BeginInvoke(DispatcherPriority.Normal, () => OnSecondLaunch(args)));
         if (instance is null)
@@ -94,17 +115,21 @@ public partial class App : Application
             return;
         }
 
-        // A copy the installer put here says which version it is now: it may
-        // have updated itself since, and Windows' list would not know.
-        InstalledCopy.RecordVersion();
+        Perf.Mark("one copy");
 
         try
         {
+            // The settings are read here, and the core loaded and asked for the
+            // colours: the first window needs all three.
             _ = ThemeManager.Shared;
+            Perf.Mark("settings and theme");
             // Language servers and extensions are given the environment a terminal would have.
             Shell.Load();
-            ExtensionCatalog.RegisterLanguages();
+            // Which extensions are installed is read on another thread, from
+            // now: it is usually known by the time what was open is put back.
+            ExtensionCatalog.BeginReading();
             controller = new MainWindowController();
+            Perf.Mark("window made");
         }
         // The core's DLL is missing, or is for another processor: the app cannot go on, and says why.
         catch (Exception error) when (error is DllNotFoundException or BadImageFormatException or EntryPointNotFoundException or TypeInitializationException)
@@ -119,22 +144,74 @@ public partial class App : Application
         controller.Window.Closed += (_, _) => Shutdown();
         BuildMenu(controller);
         Keymap.Shared.Apply();
-        controller.Start();
+        Perf.Mark("menus");
+        // The window is shown at once, with its bars and nothing between them.
+        // What was open is put back when it has been drawn (see Open): a
+        // workspace's panes read files and start programs, and none of that
+        // is allowed to stand between starting the app and seeing its window.
+        startArguments = e.Args;
+        startPaths = paths;
+        controller.Window.ContentRendered += (_, _) =>
+        {
+            Perf.SayLater("the window was drawn");
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, Open);
+        };
+        // A window that starts minimised is not drawn until it is brought up.
+        // What was open does not wait for that.
+        Ui.After(1.5, Open);
         controller.Show();
+        Perf.Mark("shown");
+        Perf.SayStart("the window was shown");
+        Perf.Watch(Dispatcher);
         SessionEnding += (_, _) => controller.Shutdown();
+    }
 
-        // Over-the-air updates. Not every run looks: see UpdatePolicy.
-        UpdateCenter.Shared.Start(e.Args, () => controller.Window, controller.Quit);
-        AllianceWorker.Shared.Start();
-        AlliancePrime.Shared.Start();
-        AllianceCenter.Shared.Start();
+    private bool opened;
+    private string[] startArguments = [];
+    private string[] startPaths = [];
 
-        // Folders and files named on the command line are opened too.
-        foreach (var path in paths) controller.OpenPath(path);
-        if (Environment.GetEnvironmentVariable("UTOPIA_RUN") is { Length: > 0 } script) controller.RunScript(script);
-        // Loading the grammars takes a moment; do it before the first file needs them.
-        var themeId = T.C.Id;
-        Core.Background(() => Core.Highlight("let x = 1\n", "warm.rs", themeId));
+    /// <summary>
+    /// Puts back what was open, opens what the command line named, and then
+    /// starts what the window can be used without: updates, Alliance, the
+    /// grammars. Once, after the first window has been drawn.
+    /// </summary>
+    private void Open()
+    {
+        if (opened || controller is not { } window) return;
+        opened = true;
+        var arguments = startArguments;
+        var paths = startPaths;
+        // A file is told its language as it is opened, and extensions bring
+        // languages: so this waits for them to be read, but not for long. If
+        // they come later still, they are taught then, to the files opened after.
+        ExtensionCatalog.WhenKnown(() =>
+        {
+            Perf.SayLater("the extensions were read");
+            window.Start();
+            // Folders and files named on the command line are opened too.
+            foreach (var path in paths) window.OpenPath(path);
+            if (Environment.GetEnvironmentVariable("UTOPIA_RUN") is { Length: > 0 } script) window.RunScript(script);
+            Perf.SayLater("what was open was put back");
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () => Perf.SayLater("the window was first idle"));
+            // Each of the rest in a turn of its own, after any key or click
+            // that is waiting, so that none of them is felt.
+            void Later(Action work) => Dispatcher.BeginInvoke(DispatcherPriority.Background, work);
+            // Over-the-air updates. Not every run looks: see UpdatePolicy.
+            Core.Background(() =>
+            {
+                var read = UpdateCenter.ReadForStart();
+                Ui.Post(() => UpdateCenter.Shared.Start(arguments, () => window.Window, window.Quit, read));
+            });
+            Later(AllianceWorker.Shared.Start);
+            Later(AlliancePrime.Shared.Start);
+            Later(AllianceCenter.Shared.Start);
+            // A copy the installer put here says which version it is now: it may
+            // have updated itself since, and Windows' list would not know.
+            Core.Background(InstalledCopy.RecordVersion);
+            // Loading the grammars takes a moment; do it before the first file needs them.
+            var themeId = T.C.Id;
+            Core.Background(() => Core.Highlight("let x = 1\n", "warm.rs", themeId));
+        }, TimeSpan.FromSeconds(1));
     }
 
     /// <summary>
@@ -163,6 +240,8 @@ public partial class App : Application
     {
         Log.Info($"instance: second launch with {args.Length} thing(s) to open");
         if (controller is null) return;
+        // What was open comes first, if this arrives before it was put back.
+        if (!opened) Open();
         foreach (var path in args) controller.OpenPath(path);
         var window = controller.Window;
         if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;

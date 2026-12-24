@@ -56,9 +56,10 @@ internal sealed class RemoteClaudePane : Pane
     public int Rows { get; private set; } = 24;
 
     private const int FedLimit = 1 << 20;
-    private readonly List<byte> fed = [];
+    // A ring, as a worker keeps its own: kept in a list, a megabyte was moved for every piece that arrived.
+    private Alliance.RecentBytes fed = new(FedLimit);
     /// <summary>The newest of what the pane has been given to draw, for checks.</summary>
-    public IReadOnlyList<byte> Fed => fed;
+    public IReadOnlyList<byte> Fed => fed.Bytes;
 
     private readonly Grid container = new();
     private readonly Grid holder = new() { Margin = new Thickness(0, 4, 0, 4) };
@@ -139,7 +140,7 @@ internal sealed class RemoteClaudePane : Pane
                 break;
             case RemoteShowingKind.Attached:
                 terminal.Visibility = Visibility.Visible;
-                fed.Clear();
+                fed = new Alliance.RecentBytes(FedLimit);
                 // Whatever an earlier program left on the screen goes.
                 terminal.Reset();
                 break;
@@ -184,8 +185,7 @@ internal sealed class RemoteClaudePane : Pane
     /// <summary>Text from the worker's terminal.</summary>
     public void Feed(byte[] bytes)
     {
-        fed.AddRange(bytes);
-        if (fed.Count > FedLimit) fed.RemoveRange(0, fed.Count - FedLimit);
+        fed.Append(bytes);
         terminal.Feed(bytes);
     }
 

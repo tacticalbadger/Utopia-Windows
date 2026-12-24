@@ -60,6 +60,7 @@ internal sealed class ExplorerPane : Pane
     private List<FileNode> Read(FileNode node)
     {
         var hidden = AppState.Shared.Settings.ShowHiddenFiles;
+        Perf.Count("folders listed");
         var entries = Core.Try<List<DirEntry>>("fs.list_dir", new { path = node.Path, show_hidden = hidden }) ?? [];
         var old = (node.Children ?? []).GroupBy(child => child.Name, Paths.Comparer).ToDictionary(group => group.Key, group => group.First(), Paths.Comparer);
         // Nodes that still exist are kept, with whatever was read below them.
@@ -147,7 +148,58 @@ internal sealed class ExplorerPane : Pane
         Show();
     }
 
-    public override void FilesChanged(IReadOnlyList<string> paths) => Refresh();
+    /// <summary>
+    /// Files changed on disk. Only the folders that are open in the tree and
+    /// had something made, removed, renamed or written in them are read
+    /// again, and the tree is drawn again only if one was: a build that
+    /// fills a folder nobody has opened costs nothing here. With no paths
+    /// given anything may have changed, and every open folder is read.
+    /// </summary>
+    public override void FilesChanged(IReadOnlyList<string> paths)
+    {
+        if (paths.Count == 0)
+        {
+            Refresh();
+            return;
+        }
+        var folders = new HashSet<string>(Paths.Comparer);
+        foreach (var path in paths)
+        {
+            // More changed than the watcher could keep word of: it names the workspace itself.
+            if (Paths.Same(path, root.Path))
+            {
+                Refresh();
+                return;
+            }
+            folders.Add(Paths.Parent(path));
+        }
+        var any = false;
+        void Reread(FileNode node)
+        {
+            if (node.Children is null) return;
+            if (folders.Contains(node.Path))
+            {
+                node.Children = Read(node);
+                any = true;
+            }
+            foreach (var child in node.Children.Where(child => child.IsDir)) Reread(child);
+        }
+        Reread(root);
+        if (any) Show();
+    }
+
+    /// <summary>Opens a folder in the tree, and the folders that lead to it, as clicking each would.</summary>
+    public void Open(string folder)
+    {
+        if (!Paths.IsInside(folder, root.Path)) return;
+        var at = root.Path;
+        foreach (var part in Paths.Relative(folder, root.Path).Split('/'))
+        {
+            at = Paths.Join(at, part);
+            expanded.Add(at);
+        }
+        Show();
+    }
 
     /// <summary>Selects a file in the tree, opening the folders that lead to it.</summary>
     public void Select(string path, bool reveal = true)

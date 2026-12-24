@@ -694,7 +694,9 @@ internal sealed class DebugPane : Pane
     private readonly TextBox input;
     private readonly DockPanel consoleHolder = new();
     private readonly HashSet<DebugVariable> expanded = [];
-    private int shownLength;
+    // The span of the console's text that is on show, as the store counts it.
+    private long shownStart;
+    private long shownEnd;
     private bool filling;
     private Debugger Debugger => Workspace.Debugger;
 
@@ -929,18 +931,36 @@ internal sealed class DebugPane : Pane
 
     // ----- Console -----
 
+    private bool consolePending;
+
+    /// <summary>The program printed something: what it prints in one go is shown together, a moment later.</summary>
     private void OutputChanged(string channel)
     {
-        if (channel == Debugger.Console) ShowConsole(full: false);
+        if (channel != Debugger.Console || consolePending) return;
+        consolePending = true;
+        Ui.After(0.05, () =>
+        {
+            consolePending = false;
+            ShowConsole(full: false);
+        });
     }
 
     private void ShowConsole(bool full)
     {
-        var contents = Workspace.Intelligence.Output.Contents(Debugger.Console);
+        var output = Workspace.Intelligence.Output;
+        var (start, end) = output.Span(Debugger.Console);
         var document = consoleText.Document;
-        if (!full && contents.Length >= shownLength && document.TextLength == shownLength) document.Insert(document.TextLength, contents[shownLength..]);
-        else document.Text = contents;
-        shownLength = contents.Length;
+        if (!full && start >= shownStart && start <= shownEnd && end >= shownEnd && document.TextLength == shownEnd - shownStart)
+        {
+            // Only what is new is added, and what the store let go of goes here too.
+            if (start > shownStart) document.Remove(0, (int)(start - shownStart));
+            if (end > shownEnd) document.Insert(document.TextLength, output.From(Debugger.Console, shownEnd));
+        }
+        else
+        {
+            document.Text = output.Contents(Debugger.Console);
+        }
+        (shownStart, shownEnd) = (start, end);
         consoleText.ScrollToEnd();
     }
 }

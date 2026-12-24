@@ -47,13 +47,28 @@ internal sealed class Diagnostic
     };
 }
 
-/// <summary>The text that servers, extensions and debuggers print, by channel.</summary>
+/// <summary>
+/// The text that servers, extensions and debuggers print, by channel.
+///
+/// A channel's text is added to where it is kept. It used to be made
+/// again whole for every line: with a few hundred thousand characters
+/// kept, each line then cost a copy of them all, and a program that wrote
+/// a few thousand lines at once held the window up for a second.
+/// </summary>
 internal sealed class OutputStore
 {
-    private const int Limit = 400_000;
+    /// <summary>The most that is kept of a channel. Past it the oldest quarter goes.</summary>
+    internal const int Limit = 400_000;
+
+    private sealed class Channel
+    {
+        public readonly System.Text.StringBuilder Text = new();
+        /// <summary>How many characters have gone from the front, ever.</summary>
+        public long Dropped;
+    }
 
     public List<string> Order { get; } = [];
-    private readonly Dictionary<string, string> text = [];
+    private readonly Dictionary<string, Channel> channels = [];
 
     /// <summary>Raised with the channel that changed.</summary>
     public event Action<string>? Changed;
@@ -61,24 +76,49 @@ internal sealed class OutputStore
     public void Append(string channel, string addition)
     {
         if (addition.Length == 0) return;
-        if (!text.TryGetValue(channel, out var current))
+        if (!channels.TryGetValue(channel, out var kept))
         {
             Order.Add(channel);
-            current = "";
+            channels[channel] = kept = new Channel();
         }
-        current += addition;
-        if (current.Length > Limit) current = current[^(Limit * 3 / 4)..];
-        text[channel] = current;
+        kept.Text.Append(addition);
+        if (kept.Text.Length > Limit)
+        {
+            var cut = kept.Text.Length - Limit * 3 / 4;
+            kept.Text.Remove(0, cut);
+            kept.Dropped += cut;
+        }
         Changed?.Invoke(channel);
     }
 
     public void Clear(string channel)
     {
-        text[channel] = "";
+        if (channels.TryGetValue(channel, out var kept))
+        {
+            kept.Dropped += kept.Text.Length;
+            kept.Text.Clear();
+        }
         Changed?.Invoke(channel);
     }
 
-    public string Contents(string channel) => text.GetValueOrDefault(channel, "");
+    public string Contents(string channel) => channels.TryGetValue(channel, out var kept) ? kept.Text.ToString() : "";
+
+    /// <summary>
+    /// Where what is kept of a channel starts and ends, counted from the
+    /// first character ever written to it. A view that remembers the span
+    /// it shows can tell what was added and what has gone, and need not
+    /// take the whole text again.
+    /// </summary>
+    public (long Start, long End) Span(string channel) =>
+        channels.TryGetValue(channel, out var kept) ? (kept.Dropped, kept.Dropped + kept.Text.Length) : (0, 0);
+
+    /// <summary>What is kept of a channel from a place on, counted as <see cref="Span"/> counts.</summary>
+    public string From(string channel, long position)
+    {
+        if (!channels.TryGetValue(channel, out var kept)) return "";
+        var start = (int)Math.Clamp(position - kept.Dropped, 0, kept.Text.Length);
+        return kept.Text.ToString(start, kept.Text.Length - start);
+    }
 }
 
 /// <summary>A place in a file, for going back to.</summary>

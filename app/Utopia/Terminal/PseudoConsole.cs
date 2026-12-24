@@ -94,6 +94,8 @@ internal sealed class PseudoConsole : IDisposable
     private readonly FileStream output;
     private readonly object gate = new();
     private bool closed;
+    // What is typed, waiting for the thread that writes it to the program: see Write.
+    private readonly System.Collections.Concurrent.BlockingCollection<byte[]> typed = [];
 
     public int ProcessId { get; }
 
@@ -224,6 +226,31 @@ internal sealed class PseudoConsole : IDisposable
         { IsBackground = true, Name = "terminal output" };
         reader.Start();
 
+        var writer = new Thread(() =>
+        {
+            try
+            {
+                foreach (var bytes in typed.GetConsumingEnumerable())
+                {
+                    lock (gate)
+                    {
+                        if (closed) break;
+                    }
+                    input.Write(bytes);
+                    input.Flush();
+                }
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+            finally
+            {
+                // The pipe is this thread's to close: nobody else writes to it.
+                try { input.Dispose(); } catch (IOException) { }
+            }
+        })
+        { IsBackground = true, Name = "terminal input" };
+        writer.Start();
+
         var waiter = new Thread(() =>
         {
             var handle = process;
@@ -245,21 +272,24 @@ internal sealed class PseudoConsole : IDisposable
         waiter.Start();
     }
 
-    /// <summary>What the program reads as typed.</summary>
+    /// <summary>
+    /// What the program reads as typed. It is handed to a thread of the
+    /// pseudo-console's own, which writes it, in the order it was given.
+    /// The pipe takes no more than the console at its far end has read,
+    /// which is some hundreds of thousands of characters a second: written
+    /// from the window's thread, a megabyte pasted held the whole window
+    /// for two seconds, and eight for twenty-five.
+    /// </summary>
     public void Write(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length == 0) return;
         lock (gate)
         {
             if (closed) return;
-            try
-            {
-                input.Write(bytes);
-                input.Flush();
-            }
-            catch (IOException) { }
-            catch (ObjectDisposedException) { }
         }
+        try { typed.Add(bytes.ToArray()); }
+        // Closed in that moment: there is nobody to type to.
+        catch (InvalidOperationException) { }
     }
 
     public void Resize(int cols, int rows)
@@ -306,7 +336,9 @@ internal sealed class PseudoConsole : IDisposable
             closed = true;
         }
         Kill();
-        try { input.Dispose(); } catch (IOException) { }
+        // Nothing more is taken to be typed. The thread that writes closes the
+        // pipe when it sees this, or when the console at the far end has gone.
+        typed.CompleteAdding();
         // The output is left to the reader, which ends when the pseudo-console has closed.
     }
 }

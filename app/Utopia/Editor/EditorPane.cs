@@ -323,6 +323,18 @@ internal sealed class EditorPane : Pane
     private DateTime? modified;
     private bool loaded;
     private bool settingText;
+    private bool disposed;
+    /// <summary>Where to go once the file has been read, asked for while it was still being read.</summary>
+    private (int Line, int Column, int Select)? wanted;
+
+    /// <summary>
+    /// Set while a workspace's panes are put back: a file opened then is read
+    /// on another thread and shown when it has been read, so that the window
+    /// never waits for a file it is only putting back. A file a person or a
+    /// command opens is read at once as ever, because what opened it may go
+    /// on to use its text. The window's thread alone sets and reads this.
+    /// </summary>
+    internal static bool ReadsLater;
 
     private int version;
     private readonly Debouncer highlightDebounce = new(0.12);
@@ -408,7 +420,7 @@ internal sealed class EditorPane : Pane
 
         container.Children.Add(Editor);
         ApplySettings();
-        Load();
+        if (ReadsLater) LoadLater(); else Load();
     }
 
     public override FrameworkElement View => container;
@@ -558,6 +570,7 @@ internal sealed class EditorPane : Pane
 
     public override void Dispose()
     {
+        disposed = true;
         Assist.Dispose();
         Workspace.Intelligence.Closed(this);
     }
@@ -626,21 +639,59 @@ internal sealed class EditorPane : Pane
 
     private static readonly HashSet<string> ImageTypes = ["png", "jpg", "jpeg", "gif", "tiff", "tif", "bmp", "ico", "webp"];
 
-    private void Load()
+    /// <summary>What was found where the file should be: its bytes, or that it is too large to show, or neither when it could not be read.</summary>
+    private readonly record struct FileRead(DateTime? Modified, byte[]? Data, long TooLarge);
+
+    /// <summary>Reads a file. It waits for the disk, and touches nothing of the editor's: it may be called on any thread.</summary>
+    private static FileRead Read(string path)
     {
-        modified = ModifiedAt(FilePath);
-        byte[] data;
+        var modified = ModifiedAt(path);
         try
         {
-            var info = new FileInfo(FilePath);
-            if (info.Exists && info.Length > MaxOpenBytes)
-            {
-                ShowPlaceholder($"This file is {info.Length / 1_000_000} MB, too large to edit here.");
-                return;
-            }
-            data = File.ReadAllBytes(FilePath);
+            var info = new FileInfo(path);
+            if (info.Exists && info.Length > MaxOpenBytes) return new FileRead(modified, null, info.Length);
+            return new FileRead(modified, File.ReadAllBytes(path), 0);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return new FileRead(modified, null, 0);
+        }
+    }
+
+    private void Load() => Show(Read(FilePath));
+
+    /// <summary>As <see cref="Load"/>, with the reading done off the window's thread: see <see cref="ReadsLater"/>.</summary>
+    private void LoadLater()
+    {
+        var path = FilePath;
+        // Nothing is typed into a file that is not there yet.
+        Editor.IsReadOnly = true;
+        Core.Background(() =>
+        {
+            var read = Read(path);
+            Ui.Post(() =>
+            {
+                if (disposed) return;
+                Editor.IsReadOnly = false;
+                Show(read);
+                if (wanted is var (line, column, select))
+                {
+                    wanted = null;
+                    GoTo(line, column, select);
+                }
+            });
+        });
+    }
+
+    private void Show(FileRead read)
+    {
+        modified = read.Modified;
+        if (read.TooLarge > 0)
+        {
+            ShowPlaceholder($"This file is {read.TooLarge / 1_000_000} MB, too large to edit here.");
+            return;
+        }
+        if (read.Data is not { } data)
         {
             // A file that does not exist yet starts empty and is created on save.
             SetText("");
@@ -710,7 +761,8 @@ internal sealed class EditorPane : Pane
 
     public void Save()
     {
-        if (placeholder is not null) return;
+        // A file still being read has nothing of its own to save yet.
+        if (placeholder is not null || !loaded) return;
         if (AppState.Shared.Settings.FormatOnSave) Assist.Format(Write);
         else Write();
     }
@@ -856,6 +908,12 @@ internal sealed class EditorPane : Pane
     public void GoTo(int line, int column = 0, int select = 0)
     {
         if (placeholder is not null) return;
+        if (!loaded)
+        {
+            // The file is still being read: gone to when it has been.
+            wanted = (line, column, select);
+            return;
+        }
         var document = Editor.Document;
         var index = Math.Min(Math.Max(line, 1), document.LineCount);
         var found = document.GetLineByNumber(index);

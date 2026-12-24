@@ -133,11 +133,21 @@ internal sealed class UpdateCenter
     }
 
     /// <summary>
+    /// The two small files <see cref="Start"/> needs: where updates come from,
+    /// beside the program, and what this copy remembers of looking. Reading
+    /// them waits for the disk, so the app does it off the window's thread
+    /// and hands them to <see cref="Start"/>.
+    /// </summary>
+    public static (UpdateSettings? Settings, UpdatePreferences Preferences) ReadForStart() =>
+        (UpdateSettings.Load(AppContext.BaseDirectory), UpdatePreferences.Load(Path.Combine(AppPaths.UpdatesDirectory, UpdatePreferences.FileName)));
+
+    /// <summary>
     /// Start looking for updates, unless this run has no business looking.
     /// </summary>
     /// <param name="owner">The window an offer is shown over.</param>
     /// <param name="quit">Ends the app as its Exit does: every editor saves first.</param>
-    public void Start(IReadOnlyList<string> arguments, Func<Window?> owner, Action quit)
+    /// <param name="read">What <see cref="ReadForStart"/> read, when it was read beforehand on another thread.</param>
+    public void Start(IReadOnlyList<string> arguments, Func<Window?> owner, Action quit, (UpdateSettings? Settings, UpdatePreferences Preferences)? read = null)
     {
         if (updater is not null) return;
         this.owner = owner;
@@ -159,7 +169,7 @@ internal sealed class UpdateCenter
             }
         });
 
-        var settings = UpdateSettings.Load(appFolder);
+        var settings = read is { } known ? known.Settings : UpdateSettings.Load(appFolder);
         var policy = UpdatePolicy.Decide(arguments, Environment.GetEnvironmentVariable, settings);
         if (!policy.IsOn || settings is null)
         {
@@ -171,7 +181,7 @@ internal sealed class UpdateCenter
             settings, policy.Feed, updates, AppVersion.Current,
             UpdateFeed.ArchitectureName(RuntimeInformation.ProcessArchitecture), line => Log.Info("updates: " + line));
         preferencesPath = Path.Combine(updates, UpdatePreferences.FileName);
-        preferences = UpdatePreferences.Load(preferencesPath);
+        preferences = read?.Preferences ?? UpdatePreferences.Load(preferencesPath);
         // The switch for the daily look is with the rest of the settings.
         preferences = preferences with { Automatic = AppState.Shared.Settings.AutoUpdate };
         Notices.SettingsChanged += () => ChecksAutomatically = AppState.Shared.Settings.AutoUpdate;

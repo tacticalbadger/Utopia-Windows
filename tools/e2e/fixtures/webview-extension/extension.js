@@ -8,6 +8,7 @@ const out = vscode.window.createOutputChannel('Fixture');
 const note = (text) => out.appendLine(text);
 let panel;
 let goodbye;
+let flooded = 0;
 // A real picture that is in none of the folders the page may read.
 let outside;
 
@@ -25,6 +26,8 @@ function page(webview, uri, name) {
 
 function listen(webview, name) {
   webview.onDidReceiveMessage((m) => {
+    // The page's answers to a flood are counted, not written down one by one.
+    if (m.type === 'flooded') { flooded += 1; if (m.last) note(`flood answered ${flooded} of ${m.of}, state kept ${m.kept}`); return; }
     const bytes = m.bytes instanceof Uint8Array ? `bytes ${[...m.bytes].join(',')}` : 'no bytes';
     note(`${name} ${m.type} ${m.opened || m.text || ''} ${bytes}`);
   });
@@ -70,6 +73,49 @@ exports.activate = (context) => {
     }),
     vscode.commands.registerCommand('fixture.closeDiff', async () => note(`diff closed=${await vscode.window.tabGroups.close(diffTab())} left=${!!diffTab()}`)),
     vscode.commands.registerCommand('fixture.hidden', () => {}),
+    // What a chat does while an answer arrives: the page is sent the whole of a
+    // long conversation again and again, a few times a second for a while,
+    // and keeps its state each time; and a channel is written to line by line.
+    // "fixture.flood" takes how many messages, how many characters in each,
+    // and how many lines of output.
+    vscode.commands.registerCommand('fixture.flood', async (count = 120, size = 400000, lines = 4000) => {
+      if (!panel) { note('flood: no page is open'); return; }
+      flooded = 0;
+      const words = 'what was said, and what was answered. ';
+      const body = words.repeat(Math.ceil(size / words.length)).slice(0, size);
+      note(`flood begins: ${count} messages of ${size} characters, ${lines} lines`);
+      for (let i = 0; i < lines; i++) out.appendLine(`flood line ${i}: a line such as a language server writes when it is asked to say everything`);
+      for (let i = 0; i < count; i++) {
+        panel.webview.postMessage({ type: 'flood', number: i, of: count, last: i === count - 1, body });
+        await new Promise((resolve) => setTimeout(resolve, 8));
+      }
+      note('flood sent');
+    }),
+    // What a language server does when it has read a whole workspace: problems
+    // reported for many files one after another, and a line in the status bar
+    // that changes as it goes. "fixture.problems" takes how many files, how
+    // many problems in each, and how many times over.
+    vscode.commands.registerCommand('fixture.problems', async (files = 600, each = 5, rounds = 3) => {
+      const found = vscode.languages.createDiagnosticCollection('fixture');
+      const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1);
+      status.show();
+      const folder = vscode.workspace.workspaceFolders[0].uri;
+      note(`problems begin: ${files} files, ${each} in each, ${rounds} times`);
+      for (let round = 0; round < rounds; round++) {
+        for (let i = 0; i < files; i++) {
+          const list = [];
+          for (let j = 0; j < each; j++) {
+            list.push(new vscode.Diagnostic(new vscode.Range(j, 0, j, 5), `problem ${j} of round ${round} in file ${i}`, j % 2 ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Error));
+          }
+          found.set(vscode.Uri.joinPath(folder, `made-up/file${i}.py`), list);
+          if (i % 10 === 0) status.text = `Checking ${i} of ${files}`;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      found.clear();
+      status.dispose();
+      note('problems done');
+    }),
     vscode.window.registerWebviewPanelSerializer('fixturePanel', {
       async deserializeWebviewPanel(p, state) { note(`panel restored opened=${state && state.opened}`); fill(p, uri, 'panel'); },
     }),

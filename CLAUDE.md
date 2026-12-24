@@ -13,19 +13,20 @@ git graph, terminals, Claude Code in a pane, and Alliance (one machine
 works through another). This repository is its native Windows app: a C#
 (WPF) shell over the Rust core `utopia-core`.
 
-**The Mac app is the behavioural reference**, at its commit `681c381`
-(its 0.3.5, 2026-12-19). Its repository is cloned beside this one
+**The Mac app is the behavioural reference**, at its commit `079900b`
+(its 0.3.6, 2026-12-23). Its repository is cloned beside this one
 (`..\ProjectUtopia`, https://github.com/tacticalbadger/ProjectUtopia,
 **private**). Read it; never add it as a remote here and never push to it.
 Its working tree may be behind: `git fetch origin` there, then read from
 `origin/main` (`git show origin/main:Sources/Utopia/DockView.swift`,
-`git log --oneline 681c381..origin/main` for what is new since). Its
+`git log --oneline 079900b..origin/main` for what is new since). Its
 `docs/superpowers/specs` has the design of each larger thing. When
 this file is silent, do what the Mac app does.
 
 **A Windows version carries the Mac's number**, as Heracles does: this app
-at 0.3.5 does what the Mac app does at 0.3.5, except for what "Parity with
-the Mac app" below lists.
+at 0.3.6 does what the Mac app does at 0.3.6, except for what "Parity with
+the Mac app" below lists. It may do more of the same kind: 0.3.6 here has
+the Mac's one mend of a slow start and what was found here beside it.
 
 **One branch: `main`.** The owner asked for the first port to be committed,
 pushed and released (2026-12-14); after that, commit when the owner asks
@@ -38,6 +39,13 @@ Owner, 2026-12-22, of this app and Heracles together: "utopia-windows and
 heracles windows have both received some updates. get the apps to parity
 and publish new builds". So 0.3.5 was ported, committed, pushed and
 published the same day.
+
+Owner, 2026-12-23: "utopia was updated on the mac with a few fixes. the
+same needs to be done here on windows. opening utopia is slow, and
+sometimes while using the app it lags. find the reason and fix it like a
+senior dev. use as many agents as needed. commit, push, merge and publish
+a new release when finished". So 0.3.6 is the Mac's 0.3.6 and what
+measuring found here, published the same way.
 
 ## Decisions
 
@@ -126,6 +134,121 @@ Claude's calls within that, each open to change:
 - **Letting go of Alt over a line does not call up the window's menu**
   (`KeyChanged` in `DividerHandle`). Windows gives Alt by itself to the
   menu, and the next key would have gone there after a look at a stretch.
+- **The window is shown before anything is put in it** (`App.Open`, from
+  0.3.6). The Mac shows its window with every pane in place. Here the
+  window comes with its bars alone, and what was open is put back once it
+  has been drawn, in the same breath where nothing is slow (some 70 ms
+  later on this PC). A workspace's panes read files and start programs,
+  and on a cold start, with every first read of a file checked by
+  Windows, none of that may stand between starting the app and seeing
+  it. Updates, Alliance and the grammars start after that again.
+- **The window's thread reads two files at the start and no more**: the
+  settings (`state.json`) and, where the theme is an extension's, its
+  theme file. Everything else that asks the disk, the registry or
+  Windows for something is asked on another thread: the manifests of
+  extensions (`ExtensionCatalog`, which keeps what was last read and
+  never scans on the window's thread; `ExtensionListChanged` says when a
+  reading has come), the themes they bring (`ThemeManager.ReloadCatalog`,
+  as the Mac at 0.3.6, and the chooser follows it where the Mac's reads
+  them again each time it opens), the files that were open
+  (`EditorPane.ReadsLater`, for a workspace being put back and for no
+  other opening: whoever opens a file may go on to use its text), where
+  Node is, this installation's id, extensions' settings and the starting
+  of the extension host itself (`ExtensionHost.Start`,
+  `Transport.StartAsync`), and the updater's two files. The settings and
+  the core are read while Windows' look is, on a second thread (`App`'s
+  constructor). **What is still asked on the window's thread, after it
+  has been drawn**: the folder an Explorer lists, the starting of a
+  terminal's shell, and Alliance's key when this PC accepts an alliance.
+- **What was open waits a second, at most, for the extensions to be
+  read**: a file is told its language as it is opened, and extensions
+  bring languages. Read later than that, they are taught to the files
+  opened afterwards, as when an extension is installed while files are
+  open.
+- **The package is not compiled ahead of time** ("ReadyToRun"). Measured
+  for 0.3.6 on the ARM64 package, seven starts each in turn: the window
+  was drawn no sooner (384 ms without, 386 with), and its thread was
+  first idle 52 ms sooner (569 and 517), for 4 MB more once the 26 MB of
+  Windows' own API is left out of it (it grows to 66 otherwise). The
+  runtime's profiling of fresh code (`TieredPGO`) made no difference that
+  could be told from chance. What the start costs is not the app's own
+  code being compiled: a third of it is Windows' look being read
+  (`ThemeMode` in `App.xaml`, some 80 ms), which every control here wears.
+- **A terminal takes its program's output in turns, behind keys, clicks
+  and drawing** (`OutputPump` in `Panes\TerminalPane.cs`): six
+  milliseconds at a time, asked for at a priority below input's, with a
+  megabyte at most waiting before the reader is held back. Taken all at
+  once and at the ordinary priority, as it was through 0.3.5, a program
+  that printed without end kept the whole window from answering for as
+  long as it printed (measured: up to six seconds at a stretch). **The
+  view draws at most once in sixteen milliseconds** (`Changed` in
+  `TerminalView.cs`), where it drew for every piece that arrived, a
+  thousand times a second. **The lines kept to scroll back to are a
+  ring, and a line that leaves is used again** (`TerminalEmulator`): kept
+  in a list, every line printed moved eight thousand others and made a
+  new one. **What is typed is written to the program by a thread of its
+  own** (`PseudoConsole.Write`): the pipe takes only what the console has
+  read, and a megabyte pasted held the window for two seconds. The Mac's
+  terminal is SwiftTerm, which has its own answers to all four.
+- **What a worker keeps of a run's output, and what the prime keeps of
+  it, is a ring too** (`RecentBytes` in `Alliance\Rules.cs`): laid out
+  afresh for every piece, a second of a program's printing cost the
+  worker's window most of a second.
+- **What helper programs say is taken in turns too** (`Arrivals` in
+  `Support\Arrivals.cs`, used by `Transport` in `Code\Sessions.cs` for
+  language servers, debug adapters, the extension host and Alliance's
+  links): eight milliseconds at a time. The first turn is asked for as
+  any task is, so that a message is dealt with as soon as it was; a turn
+  asked for because the last ran out with more waiting is asked for at
+  the priority named for input, which gives way to keys, clicks and
+  drawing. Each message used to be a task of its own ahead of all of
+  those: 120 long messages and 4,000 printed lines kept the window from
+  answering for three seconds. **A message longer than 64 KB is handed
+  to the core by a thread of its own** (the whole text of a large file,
+  sent at every pause in the typing), and what is sent after it goes the
+  same way until that thread has caught up, so the order never changes;
+  `Transport.Settle` waits for it before a program is ended or a link
+  closed. The Mac was not measured for any of this.
+- **A flood gives way to idle work as well**, on this PC: both kinds of
+  turn stand above the priorities of work left for an idle moment (an
+  editor goes to its line so, `Ui.Idle`), which would wait out a flood
+  that kept the window's thread busy without a break. Measured with a
+  terminal and an extension flooding together, such work waited 0 ms:
+  the thread takes output in faster than a console gives it. Both parts
+  of `test-panes.ps1` check it (`idle:`). If it ever fails, a turn asked
+  for again belongs at the lowest priority there is.
+- **A channel's text is added to where it is kept** (`OutputStore` in
+  `Code\Intelligence.cs`), and the Output pane and the debug console take
+  only what is new, 50 ms after the first change. Rebuilt whole for every
+  line, 20,000 lines handed out 12.7 GB of memory.
+- **After files change, the panes are told only of news**
+  (`Model\GitChanges.cs`, `ReadGit` in `Workspace.cs`): if git says
+  something it did not say before, if a file it lists as changed was
+  written, or if git's own files changed. Git rests twice as long as its
+  last answer took (a quarter of a second to ten) between askings made
+  because files changed; asked outright it answers at once. More than
+  5,000 changed paths are passed on as "anything may have changed". **The
+  Explorer reads again only the open folders something changed in**
+  (`FilesChanged` in `ExplorerPane.cs`). Before, every batch of changes
+  read the git graph and every folder ever opened again, a few times a
+  second for as long as a build ran.
+- **Quick Open looks for files off the window's thread**
+  (`ShowQuickOpen`, `PaletteController.ShowAsync`). Return pressed before
+  the list for what was typed has come chooses from that list when it
+  comes, or after two seconds from what is shown.
+- **What is installed is looked at again when the Extensions pane
+  opens** (`ExtensionCatalog.LookAgain`): the folder's own date is asked
+  for off the window's thread, and if it has changed the folder is read
+  again. Nothing that runs is restarted for it. Through 0.3.5 the date
+  was asked for on the window's thread at every asking.
+- **The watchdog asks the window's thread at the priority `Loaded`**
+  (`Perf.Watch`), the lowest that Windows Presentation Foundation never
+  puts off. One lower, at the priority named for input, a task also
+  waits for as long as input is waiting to be read, and every key in a
+  palette logged a wait of 60 to 125 ms with nothing held up.
+  `UTOPIA_WAITS_MS` names a threshold other than 200 ms, for hunting
+  what is shorter. `Perf.Doing` names what the thread was at, and
+  `Perf.Count` counts things that cost (`did[label]` after `waits:`).
 - **Paths**: a file is always written Windows' way with a capital drive
   letter (`Paths.Canonical`), because panes are told apart by it; a path
   inside a workspace is written with "/" as git writes one, and the core
@@ -176,10 +299,10 @@ tools\publish.ps1 -DryRun               # every check, nothing sent
 tools\publish.ps1                       # the release (draft, files, publish)
 tools\make-icon.ps1                     # only after changing the icon
 node tools\e2e\test-exthost.js          # the extension host, without the app
-tools\e2e\test-panes.ps1                # the window, the panes' menus, resizing panes, extensions' pages
+tools\e2e\test-panes.ps1                # the window and its opening, menus, resizing, a terminal, load, pages
 ```
 
-The last one opens windows and moves the pointer for about three minutes,
+The last one opens windows and moves the pointer for about six minutes,
 and holds the Alt key down three times, each time only after finding that
 its own window is the one in front.
 Extensions need Node.js, and where there is none the copy inside VS Code
@@ -200,11 +323,36 @@ tree of panes in words and where each group is, `stretch:x,y` the part of
 a line a drag with Alt there would move, and `drag:x1,y1,x2,y2` (with
 `,alt`) drags a line without touching the pointer: it calls what the
 mouse's handlers call. `realdrag:` and `realhover:x,y` use the real
-pointer and the real Alt key, for the handlers themselves. Two copies form an
+pointer and the real Alt key, for the handlers themselves. `termstats:<label>`
+says what the terminals have cost the window's thread since it was last
+asked (bytes taken in, turns, drawings, and how promptly the thread
+answered), `termtypeall:` types into every terminal, `termpaste:N` pastes
+N kilobytes and says how long the call kept the thread, and
+`memory:<label>` tidies the memory and says how much is held and how many
+panes of each kind are still alive. `idle:<label>` says how long work
+left for an idle moment waited, `expand:<folder>` opens a folder in the
+Explorer, `exthost:run <command> <numbers>` runs a command of an
+extension's (the fixture's `fixture.flood` and `fixture.problems` make
+the loads), and `extension:installed <label>` says which extensions
+Utopia has itself, as last read. Two copies form an
 alliance on one PC with `UTOPIA_ALLIANCE_PORT` and the `alliance:` steps;
 `alliance:obey <file>` does the steps appended to a file, a line each.
 This machine's clock steps backwards now and then: build with
 `--no-incremental` (the scripts do).
+
+**How long the start took, and what kept the window waiting, are in the
+log** (`Support\Perf.cs`), on the owner's PC as on a trial: `start: the
+window was shown after N ms (before the app .., the look of Windows ..,
+...)`, then when it was drawn, when what was open was put back, when the
+extensions were ready and a terminal had its first words; and `ui: kept
+waiting N ms: <what>` whenever the window's thread took a fifth of a
+second or more to answer. **A slow start is read there first.**
+`waits:<label>` in a scripted run says how many such waits there were
+since it was last asked, and `themes:<label>` the themes on offer.
+`tools\e2e\slow-file.ps1` makes a file slow to open, as software that
+checks files does: the next program to open it waits until it is let go.
+`UTOPIA_HOME_DIR`, taken only in a run on a settings folder of its own,
+names the folder where VS Code's extensions are looked for.
 
 ## Updates
 
@@ -228,7 +376,7 @@ repository is ever made public, nothing needs changing.
 
 ## Parity with the Mac app
 
-Everything in the Mac app at 0.3.5 is here, except:
+Everything in the Mac app at 0.3.6 is here, except:
 
 - Alliance's notices are not system notifications (see Decisions).
 - Find and Replace in a file asks for both texts and replaces every match;
@@ -255,13 +403,26 @@ Everything in the Mac app at 0.3.5 is here, except:
   drag began in last until it ends. It guards a fault of the Mac's own
   making (a view let go while its press is still being followed), which
   cannot happen where the dock follows the drag (see Decisions).
+- The Mac's check of opening makes an extension's manifest a pipe. Windows
+  has no pipe that is a file in a folder, so here the manifest is held
+  under an exclusive opportunistic lock (`tools\e2e\slow-file.ps1`),
+  which makes whoever opens it wait just the same.
+- The theme chooser lists what is known and follows a reading made off
+  the window's thread; the Mac's reads every manifest again, on its main
+  thread, each time it opens. And the window is shown before its panes
+  (see Decisions).
+- What 0.3.6 mends beyond the themes was found by measuring here, and the
+  Mac was not measured for it: helper programs' messages, the output
+  channels, git after files change and Quick Open (see Decisions; "For
+  the Mac repository" has what was read in its Swift). The terminal is
+  this app's own, so its mends have no counterpart there.
 - `scripts/test-alliance.sh` has no Windows form. Its rules are the unit
   tests in `AllianceRulesTests.cs`; what two copies do together was
   checked by hand (see "Not verified").
 
 ## For the Mac repository
 
-The core here is the Mac's at `681c381` (which differs from `2ecba21` in
+The core here is the Mac's at `079900b` (which differs from `2ecba21` in
 its version number alone) with these changes, each written
 so that the Mac repository can take it as it is:
 
@@ -307,6 +468,25 @@ not told to the extensions (`PaneChanged`); and a page whose extensions were
 restarted while another workspace was in front stays empty on return
 (`Loaded` in `WebviewPane`).
 
+
+Found for 0.3.6 by making files slow to open here, and the same in the
+Mac's Swift by reading it (not measured on a Mac). Its 0.3.6 took the
+themes off the main thread; these are still on it before the first window
+or just after:
+
+- `ExtensionCatalog.registerLanguages()` in `App.swift` reads the manifest
+  of every installed extension before the window is made. One manifest
+  held for three seconds held the window here for three seconds.
+- A file that was open is read on the main thread as its pane is made
+  (`Data(contentsOf:)` in `EditorPane.swift`), for every group that shows
+  a file.
+- The extension host's start reads this installation's id and extensions'
+  settings and starts Node on the main thread (`ExtensionHost.start`),
+  just after the window is shown and before it is first drawn.
+- The theme chooser, and the installing and removing of an extension,
+  still call `reloadCatalog()`, which reads every manifest on the main
+  thread: the wait the first window had, at those moments.
+
 And the tests, `tools\e2e\test-exthost.js` with its fixture: they run on
 both systems, and the picture a page must not see is a real one. The Mac's
 check asks for `/etc/hosts` as a picture, which would not show even if the
@@ -341,9 +521,68 @@ with the real pointer and the real Alt key (the colour on a line while Alt
 is held and gone when it is let go, a snap, a regrouping, a plain drag).
 The colour was looked at in a picture.
 
+Checked for 0.3.6, the start: on a trial folder with the nine extensions
+the owner's copy has and a workspace with an Explorer, a file, a terminal,
+the git graph, the settings, a page and Claude's pane, eight starts each
+of the code before and after in turn. The window was drawn after 639 ms
+before and 376 after (the least 613 and 361), and its thread was first
+idle, with everything put back, after 641 and 544. With a file held for
+three seconds by `slow-file.ps1`, the window was drawn after 3,454 ms
+before (an installed extension's manifest), 3,324 (a file that was
+open) and 3,716 (the installation's id, read as the extension host
+starts), and after 376 to 406 ms now for each of them, with no wait of
+the window's thread. `test-panes.ps1` has these as its "opening" part
+(16 checks, with an extension put in the folder by hand).
+
+Checked for 0.3.6, of the terminal: a program printing two million lines
+in a small pane and in one of 180 by 47, three terminals printing at once
+with the window resized meanwhile, a full-screen repaint sixty times a
+second, a line of three million characters, a paste of eight megabytes,
+and the real pointer moved about while a terminal floods; and that panes
+opened and closed many times are let go (`memory:`). `test-panes.ps1`
+floods a terminal and pastes into it at every run.
+
+Checked for 0.3.6, in use: an extension's page sending 120 messages of
+400 KB while 4,000 lines are printed (one wait of 2,967 ms before, none
+after), 20,000 lines to one channel (12.7 GB handed out before, about 60
+MB after), 12,000 files churned in a folder git ignores beside a tree of
+15,000 it has not seen, in a workspace of 50,000 files (17 readings of
+the git graph and 60 folder listings in 20 batches before; 3 and 10 in
+the whole run after), and files of 4.9 and 6.7 MB typed into and opened
+(71 to 376 ms on the window's thread before, under 50 after).
+`test-panes.ps1` has these as its "load" part (16 checks), with a change
+and a commit made outside the app that the panes must still hear of.
+Loads that showed nothing: a copy left alone for half a minute, a git
+graph of 3,000 commits, a search over 30,000 files, an Explorer with 300
+folders, a Python and a YAML file with the owner's nine extensions awake,
+1,800 reports of problems.
+
+Checked for 0.3.6, of the three together (they were made apart, by three
+agents, and merged): a terminal and an extension flooding at once, with
+no wait of the window's thread, work left for an idle moment answered in
+0 ms, every message answered and the terminal stopped by its key; and
+six starts on the trial folder, the window drawn after 359 to 404 ms and
+its thread first idle, with everything put back, after 487 to 562.
+
 Not checked, because this PC has no language server
 and no second machine to hand, or because it needs a person:
 
+- **A terminal's output on a worker and on its prime under load**: the
+  rings were timed by themselves, and no run on another machine was
+  flooded. **Claude Code itself printing**: the loads were programs
+  written to print as it does.
+- **What the owner's lag was**: their workspace is small, and a trial has
+  no sign-in for Claude Code, so their session could not be made again.
+  What fits it is a terminal or Claude's pane printing, and an extension
+  saying a great deal; `ui: kept waiting` in the installed copy's log
+  will name whatever is left.
+- **Alliance with long messages**: `Transport.Settle` is in the unit
+  tests, and no two copies were run with it. **A language server that
+  is not an extension's**: none is on this PC. **What is still on the
+  window's thread and was measured**: the starting of a helper program
+  (95 ms, once each), the listing of a folder (145 ms for one of 20,000
+  entries), a palette's first drawing (54 ms), and `Git.RunSync` in
+  `AlliancePrime`.
 - **Resizing in a pane window**: the dock there is the same class, and no
   check drags a line in one. **A hand on a mouse**: the real pointer was
   moved by the check, in three jumps. **A line beside an extension's
@@ -354,6 +593,20 @@ and no second machine to hand, or because it needs a person:
   **A display that is not scaled by a whole number** (125 %, 150 %): the
   rules work in points and this PC is at 200 %.
 
+- **A cold start**: the first start after the PC is switched on, or after
+  Windows Defender has new definitions, when every file the app opens is
+  read from the disk and checked. It cannot be had on demand without an
+  administrator, and a fresh copy of the package started only 100 ms
+  slower than a warm one, so nothing here says what the owner's slow
+  start cost or how much of it is gone. What is known is what no longer
+  waits for a file (above), and that the runtime's own files (200 MB,
+  254 of them, of which a start loads perhaps a third) and the app's
+  being unsigned are still checked by Windows before any of the app's
+  code runs. **The log of the installed copy will say**: `start:` gives
+  the time before the app's own code and each step after it.
+- **A file put back that is slow for longer than a person waits**: its
+  pane is empty and takes no typing until it has been read, which a
+  check saw for five seconds; nobody has looked at it.
 - **A conversation in Claude Code's chat**: the trial had no sign-in, so
   nothing was asked of it, no picture pasted into it, and no edit of its
   shown as a diff (the fixture's diff was).
@@ -374,61 +627,58 @@ and no second machine to hand, or because it needs a person:
 
 ## Current state (update in every commit)
 
-**0.3.5 (2026-12-22): Alt-drag a line to resize one pane at a time**, level
-with the Mac's 0.3.5 (its ten commits `2ecba21..681c381`). New here:
-`Model\DockResize.cs` (the sizes of panes in points, the stretches of a
-line, a stretch made a line of its own, a line moved while the panes beyond
-it keep their size), the gesture, the accent colour on a stretch and the
-dock following the drag in `Dock\DockView.cs`, five steps for a scripted
-run (`drag`, `stretch`, `layout`, and with the real pointer `realdrag` and
-`realhover`), `DockTests.cs`, and the "resizing" part of
-`tools\e2e\test-panes.ps1`. A plain drag does what it did, and a layout
-made with Alt is an ordinary layout, saved and read as before. The core is
-unchanged but for its version number.
+**0.3.6 (2026-12-23): the window opens sooner, and goes on answering
+while programs print and extensions talk.** Level with the Mac's 0.3.6
+(its two commits `681c381..079900b`: the themes extensions bring are read
+after the window is shown), with what measuring found here beside it. The
+measuring came first (`Support\Perf.cs`: the `start:` and `ui: kept
+waiting` lines of the log). Then three agents worked apart, each in a
+worktree of its own, on the start, on the terminal and drawing, and on
+use under load; their branches were merged and checked together, and the
+whole is one commit on `main`.
 
-Tests: 72 in Rust, 286 in .NET (28 of them the layout's), 76 checks of the
-extension host (`test-exthost.js`) and 67 of the app (`test-panes.ps1`, 27
-of them resizing), all passing on the ARM64 build. **This PC has Node.js
-now** (26.15), so both checks ran on it and not on the copy inside VS Code,
-for the first time. The Rust tests were run before the core's version
-number was changed, which is all that changed in it: a test program built
-afresh asks about the firewall (Alliance's tests listen), and that question
-is the owner's to answer.
+What it found and mended, each with its numbers under "Not verified" and
+its reasons under "Decisions":
 
-The release is `v0.3.5` on this repository: **published 2026-12-22 as
-build 6**, from commit `9871871`, with the installer, the disc image and
-the archive for each processor, the feed and the checksums. `main` is ahead
-of it by this note and by one sentence of `docs\release-notes\0.3.5.md`,
-which was put right after the commit and before the feed was signed: the
-release's notes and the feed have the sentence as it is now, and the
-tagged commit has it as it was ("a pane is never made smaller than
-before", which could be read as saying that no pane shrinks).
+- **The start**: the window waited for the manifest of every extension
+  (themes, as on the Mac, and languages), for each file that was open,
+  and for the extension host's start. None of them is on its thread now,
+  and the window is shown before its panes. Drawn after 639 ms before and
+  some 375 after on the trial folder; with a file held for three seconds,
+  after 3.3 to 3.7 s before and under 0.41 s after.
+- **A terminal**: output taken in turns behind input, drawn at most once
+  a frame, scrollback a ring, typing written by a thread of its own. A
+  flood that kept the window still for up to six seconds leaves it
+  answering in a millisecond.
+- **Use under load**: helper programs' messages in turns, long ones
+  handed over off the window's thread, a channel's text added in place,
+  the panes told of git's news only, the Explorer reading only what
+  changed, Quick Open off the window's thread.
 
-What was run of the packages, on the ARM64 PC they were built on: **all 67
-checks of `test-panes.ps1` on each package's folder**, the x64 one under
-Windows' emulation, with the real pointer and the Alt key in both. (For
-0.3.4 that check could only be run on the development build.) **The
-installers were not run**, as before: the owner's own copy is installed
-here under the same id, and a trial install would take over its entry.
+**The slow start the owner sees was not made again here**: a warm start
+was 0.6 s before any of this, and the first start after the PC is
+switched on cannot be had on demand. The Mac's was half a minute and
+more, from software that checks files as they are opened, and this PC
+has Windows Defender doing that and some 65 extensions: the same cause
+is the likely one, and it is gone, but nobody has timed it. The
+installed copy's log will say (`start:`).
 
-Every file on the release was compared with what was built (length and
-SHA-256), and the tag is on `9871871`. And **a copy of the published 0.3.4
-took the update**: on a trial folder, pointed at the published feed
-(`--updater-feed`, without which a run on a settings folder of its own
-looks for nothing), it found 0.3.5, and with Install Update pressed for it
-fetched and verified it, put it in its own place and started again as
-0.3.5 build 6. The clock stepped back seven minutes in the middle of that,
-as the log's times show, and nothing minded.
-
-The owner's installed copy will be offered 0.3.5 by its daily look, or from
-Help > Check for Updates.
+Tests: 310 in .NET (24 new: `TerminalLoadTests.cs`, `LagTests.cs`), 76
+checks of the extension host (`test-exthost.js`) and 106 of the app
+(`test-panes.ps1`: 16 of opening, 7 of a terminal and 16 of load are
+new), all passing on the ARM64 build. **The 72 Rust tests were not run**:
+the core is as it was but for its version number, and a test program
+built afresh asks about the firewall (Alliance's tests listen), which is
+the owner's to answer.
 
 The owner still has to keep a copy of the update key:
 `tools\update-key.ps1 -Export <file>`, into a password manager, then
 delete the file.
 
-Next, in the order that seems most useful: hold a conversation in Claude
-Code's chat, with a picture and an edit; take the mends under "For the Mac
-repository" to the Mac repository; run `rust-analyzer` and a debugger; form
-an alliance with the Mac; port `scripts/test-alliance.sh` as a PowerShell
-check under `tools\e2e`; a replace bar; a row for `nodePath` in Settings.
+Next, in the order that seems most useful: read `start:` and `ui: kept
+waiting` in the owner's own log after a day of use, and mend what they
+name; hold a conversation in Claude Code's chat, with a picture and an
+edit; take the mends under "For the Mac repository" to the Mac
+repository; run `rust-analyzer` and a debugger; form an alliance with
+the Mac; port `scripts/test-alliance.sh` as a PowerShell check under
+`tools\e2e`; a replace bar; a row for `nodePath` in Settings.

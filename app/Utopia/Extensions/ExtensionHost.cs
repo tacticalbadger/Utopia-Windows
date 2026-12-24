@@ -40,8 +40,21 @@ internal sealed record InstalledCode(string Id, string Name, string Version, str
 
 internal static class ExtensionCatalog
 {
-    private static (DateTime? Stamp, List<InstalledCode> List)? cache;
-    private static List<InstalledCode>? borrowedCache;
+    // What is installed is read from the disk on another thread, never on
+    // the window's: an extension's manifest is a file, a first read of one
+    // can be held up for a long time (by software that checks files as they
+    // are opened, for one), and there may be a hundred of them. What was
+    // last read is kept here, for the window's thread alone.
+    private static List<InstalledCode>? installed;
+    private static List<InstalledCode>? borrowable;
+    /// <summary>Counts the readings, so that one begun earlier cannot replace one made since.</summary>
+    private static int installedReadings;
+    private static int borrowableReadings;
+    private static bool readingInstalled;
+    private static bool readingBorrowable;
+    /// <summary>When Utopia's extensions folder was itself last changed, as it stood when the folder was last read.</summary>
+    private static DateTime? installedStamp;
+    private static readonly List<Action> Waiting = [];
 
     /// <summary>VS Code's own language extensions, which are known to work in Utopia's host.</summary>
     private static readonly HashSet<string> BundledWorthOffering =
@@ -62,46 +75,167 @@ internal static class ExtensionCatalog
         ];
     }
 
+    private static bool AnyBorrowed => AppState.Shared.Settings.BorrowedExtensions.Count > 0;
+
+    /// <summary>
+    /// True once what there is to run has been read: Utopia's own extensions,
+    /// and VS Code's too if any of those is switched on.
+    /// </summary>
+    public static bool IsKnown =>
+        installed is not null && !readingInstalled && (!AnyBorrowed || (borrowable is not null && !readingBorrowable));
+
     /// <summary>
     /// Extensions that run code in the VS Code installed on this PC: the
     /// user's own, and VS Code's built-in language extensions. They are used
-    /// in place, and only the ones the user switches on.
+    /// in place, and only the ones the user switches on. As last read: the
+    /// first asking begins the reading and has nothing, and
+    /// <see cref="Notices.ExtensionListChanged"/> says when there is something.
     /// </summary>
     public static List<InstalledCode> Borrowable()
     {
-        if (borrowedCache is not null) return borrowedCache;
-        var byId = new Dictionary<string, InstalledCode>();
-        var mine = Scan(AppPaths.ExtensionsDirectory, ExtensionOrigin.Utopia).Select(ext => ext.Id).ToHashSet();
-        foreach (var ext in Scan(Path.Combine(AppPaths.Home, ".vscode", "extensions"), ExtensionOrigin.VsCode))
-        {
-            // Several versions may sit side by side; the folders sort oldest first.
-            if (ext.RunsCode && !mine.Contains(ext.Id)) byId[ext.Id] = ext;
-        }
-        foreach (var folder in BundledFolders())
-        {
-            foreach (var ext in Scan(folder, ExtensionOrigin.VsCodeBundled))
-            {
-                if (ext.RunsCode && BundledWorthOffering.Contains(Paths.Name(ext.Path))) byId[ext.Id] = ext;
-            }
-        }
-        borrowedCache = [.. byId.Values.OrderBy(ext => ext.Name, StringComparer.CurrentCultureIgnoreCase)];
-        return borrowedCache;
+        if (borrowable is null && !readingBorrowable) ReadBorrowable();
+        return borrowable ?? [];
     }
 
-    /// <summary>Every extension in Utopia's extensions folder.</summary>
+    /// <summary>Every extension in Utopia's extensions folder, as last read (see <see cref="Borrowable"/>).</summary>
     public static List<InstalledCode> Installed()
     {
-        var folder = AppPaths.ExtensionsDirectory;
-        DateTime? stamp = null;
-        try
+        if (installed is null && !readingInstalled) ReadInstalled();
+        return installed ?? [];
+    }
+
+    /// <summary>Begins reading what is installed, as the app starts, so that it is known by the time it is wanted.</summary>
+    public static void BeginReading()
+    {
+        Installed();
+        if (AnyBorrowed) Borrowable();
+    }
+
+    /// <summary>
+    /// Runs work on the window's thread once what there is to run is known:
+    /// now, if it is. With <paramref name="atMost"/> it is run after that
+    /// long whatever is known, for work that is better done without the
+    /// extensions than not done.
+    /// </summary>
+    public static void WhenKnown(Action work, TimeSpan? atMost = null)
+    {
+        if (IsKnown)
         {
-            if (Directory.Exists(folder)) stamp = Directory.GetLastWriteTimeUtc(folder);
+            work();
+            return;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        if (cache is { } known && known.Stamp == stamp) return known.List;
-        var list = Scan(folder, ExtensionOrigin.Utopia);
-        cache = (stamp, list);
-        return list;
+        var done = false;
+        void Once()
+        {
+            if (done) return;
+            done = true;
+            work();
+        }
+        Waiting.Add(Once);
+        if (atMost is { } limit) Ui.After(limit.TotalSeconds, Once);
+        BeginReading();
+    }
+
+    private static void ReadInstalled()
+    {
+        var reading = ++installedReadings;
+        readingInstalled = true;
+        var folder = AppPaths.ExtensionsDirectory;
+        Core.Background(() =>
+        {
+            // Before the reading: a change made while it reads is then found again.
+            var stamp = Stamp(folder);
+            var list = Scan(folder, ExtensionOrigin.Utopia);
+            Ui.Post(() =>
+            {
+                // A reading begun since this one has the newer list.
+                if (reading != installedReadings) return;
+                installed = list;
+                installedStamp = stamp;
+                readingInstalled = false;
+                Settled();
+            });
+        });
+    }
+
+    private static DateTime? Stamp(string folder)
+    {
+        try { return Directory.Exists(folder) ? Directory.GetLastWriteTimeUtc(folder) : null; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>
+    /// Looks whether Utopia's extensions folder has changed since it was
+    /// read: an extension put there or taken away by hand, or by another
+    /// copy of the app. If it has, the folder is read again and the lists
+    /// that show extensions follow; nothing that runs is restarted for it,
+    /// and the extensions of a workspace opened afterwards are the new ones.
+    /// The looking asks the disk, so it is done on another thread.
+    /// </summary>
+    public static void LookAgain()
+    {
+        if (installed is null || readingInstalled) return;
+        var folder = AppPaths.ExtensionsDirectory;
+        var known = installedStamp;
+        var reading = installedReadings;
+        Core.Background(() =>
+        {
+            if (Stamp(folder) == known) return;
+            Ui.Post(() =>
+            {
+                // Read again meanwhile, for whatever reason: that reading has seen the change.
+                if (reading == installedReadings) ReadInstalled();
+            });
+        });
+    }
+
+    private static void ReadBorrowable()
+    {
+        var reading = ++borrowableReadings;
+        readingBorrowable = true;
+        var own = AppPaths.ExtensionsDirectory;
+        var users = Path.Combine(AppPaths.Home, ".vscode", "extensions");
+        var bundled = BundledFolders().ToList();
+        Core.Background(() =>
+        {
+            var byId = new Dictionary<string, InstalledCode>();
+            var mine = Scan(own, ExtensionOrigin.Utopia).Select(ext => ext.Id).ToHashSet();
+            foreach (var ext in Scan(users, ExtensionOrigin.VsCode))
+            {
+                // Several versions may sit side by side; the folders sort oldest first.
+                if (ext.RunsCode && !mine.Contains(ext.Id)) byId[ext.Id] = ext;
+            }
+            foreach (var folder in bundled)
+            {
+                foreach (var ext in Scan(folder, ExtensionOrigin.VsCodeBundled))
+                {
+                    if (ext.RunsCode && BundledWorthOffering.Contains(Paths.Name(ext.Path))) byId[ext.Id] = ext;
+                }
+            }
+            List<InstalledCode> list = [.. byId.Values.OrderBy(ext => ext.Name, StringComparer.CurrentCultureIgnoreCase)];
+            Ui.Post(() =>
+            {
+                if (reading != borrowableReadings) return;
+                borrowable = list;
+                readingBorrowable = false;
+                Settled();
+            });
+        });
+    }
+
+    /// <summary>A reading has come back: the lists that show extensions draw again, and whoever waited is told.</summary>
+    private static void Settled()
+    {
+        // Switched on, VS Code's are part of what runs: read them too before saying all is known.
+        if (AnyBorrowed) Borrowable();
+        if (IsKnown)
+        {
+            RegisterLanguages();
+            var work = Waiting.ToList();
+            Waiting.Clear();
+            foreach (var item in work) item();
+        }
+        Notices.PostExtensionListChanged();
     }
 
     private static JsonObject? ReadObject(string path)
@@ -110,6 +244,7 @@ internal static class ExtensionCatalog
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 
+    /// <summary>Reads the manifest of every extension in a folder. It opens files: never called on the window's thread.</summary>
     private static List<InstalledCode> Scan(string folder, ExtensionOrigin origin)
     {
         var found = new List<InstalledCode>();
@@ -132,10 +267,24 @@ internal static class ExtensionCatalog
         return found;
     }
 
+    /// <summary>
+    /// What is on the disk has changed: an extension was installed or taken
+    /// away. It is read again, and when it is known the languages are taught
+    /// again and the extensions of every workspace start afresh.
+    /// </summary>
     public static void Invalidate()
     {
-        cache = null;
-        borrowedCache = null;
+        // Which of VS Code's are offered depends on what Utopia has itself.
+        borrowable = null;
+        borrowableReadings++;
+        readingBorrowable = false;
+        ReadInstalled();
+        WhenKnown(Changed);
+    }
+
+    /// <summary>What is switched on has changed, or what is installed has and is known again.</summary>
+    private static void Changed()
+    {
         RegisterLanguages();
         Notices.PostExtensionsChanged();
     }
@@ -143,18 +292,16 @@ internal static class ExtensionCatalog
     /// <summary>The extensions the host should run: Utopia's own, and any borrowed from VS Code.</summary>
     public static List<InstalledCode> Runnable()
     {
-        var borrowed = AppState.Shared.Settings.BorrowedExtensions;
         var list = Installed().Where(ext => ext.RunsCode && ext.IsEnabled).ToList();
-        if (borrowed.Count > 0) list.AddRange(Borrowable().Where(ext => ext.IsEnabled));
+        if (AnyBorrowed) list.AddRange(Borrowable().Where(ext => ext.IsEnabled));
         return list;
     }
 
     /// <summary>Everything that is switched on, for the languages and debuggers they declare.</summary>
     private static List<InstalledCode> Active()
     {
-        var borrowed = AppState.Shared.Settings.BorrowedExtensions;
         var list = Installed().Where(ext => ext.IsEnabled).ToList();
-        if (borrowed.Count > 0) list.AddRange(Borrowable().Where(ext => ext.IsEnabled));
+        if (AnyBorrowed) list.AddRange(Borrowable().Where(ext => ext.IsEnabled));
         return list;
     }
 
@@ -165,7 +312,8 @@ internal static class ExtensionCatalog
             settings.BorrowedExtensions.RemoveAll(other => other == id);
             if (on) settings.BorrowedExtensions.Add(id);
         });
-        Invalidate();
+        // The first one switched on may be the first time VS Code's are read.
+        WhenKnown(Changed);
     }
 
     /// <summary>Teaches the editor the languages extensions add (their ids and file names).</summary>
@@ -206,7 +354,7 @@ internal static class ExtensionCatalog
             settings.DisabledExtensions.RemoveAll(other => other == id);
             if (!enabled) settings.DisabledExtensions.Add(id);
         });
-        Invalidate();
+        WhenKnown(Changed);
     }
 
     public static void Uninstall(InstalledCode ext)
@@ -291,96 +439,159 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
 
     // ----- Lifecycle -----
 
-    /// <summary>Starts the host if there is anything for it to run. Says why not, otherwise.</summary>
-    public string? Start()
+    /// <summary>How many times a start was asked for or called off, so that a start overtaken by either is dropped when its answers come.</summary>
+    private int launches;
+    private bool starting;
+
+    /// <summary>
+    /// Starts the host if there is anything for it to run; <see cref="Problem"/>
+    /// says why not, otherwise. Nothing here waits: what is installed, where
+    /// Node is, this installation's id, the settings extensions read and the
+    /// program itself are all asked for or started off the window's thread,
+    /// and the host is running a moment after this returns.
+    /// </summary>
+    public void Start()
     {
-        if (IsRunning) return null;
-        Problem = Launch();
-        // Panes that were waiting for a page say why it is not coming.
-        if (Problem is not null) Views.HostStopped();
-        return Problem;
+        if (IsRunning || starting) return;
+        starting = true;
+        var launch = ++launches;
+        ExtensionCatalog.WhenKnown(() =>
+        {
+            if (launch == launches) Prepare(launch);
+        });
     }
 
-    private string? Launch()
+    /// <summary>The start came to nothing. Panes that were waiting for a page say why it is not coming.</summary>
+    private void Refuse(string why)
+    {
+        starting = false;
+        Problem = why;
+        Views.HostStopped();
+    }
+
+    private void Prepare(int launch)
     {
         var extensions = ExtensionCatalog.Runnable();
-        if (extensions.Count == 0) return "No extensions that run code are installed and enabled.";
-        if (ExtensionCatalog.Node is not { } node)
+        if (extensions.Count == 0)
+        {
+            Refuse("No extensions that run code are installed and enabled.");
+            return;
+        }
+        var chosen = AppState.Shared.Settings.NodePath.Trim();
+        var folder = workspace.Path;
+        Core.Background(() =>
+        {
+            var node = Shell.Which(chosen.Length == 0 ? "node" : chosen);
+            var script = ExtensionCatalog.HostScript;
+            var machine = ExtensionCatalog.MachineId;
+            // Read now, so that the window's thread finds them read when it asks.
+            ExtensionSettings.Shared.All(folder);
+            Ui.Post(() =>
+            {
+                if (launch == launches) Launch(launch, extensions, node, script, machine);
+            });
+        });
+    }
+
+    private void Launch(int launch, List<InstalledCode> extensions, string? node, string? script, string machine)
+    {
+        if (node is null)
         {
             const string message = "Extensions that run code need Node.js, which was not found. Install it (for example with “winget install OpenJS.NodeJS.LTS”), or set its path in state.json (nodePath).";
             Intelligence.Log("Extensions", message + "\n");
-            return message;
+            Refuse(message);
+            return;
         }
-        if (ExtensionCatalog.HostScript is not { } script) return "The extension host is missing from this copy of Utopia.";
-        try
+        if (script is null)
         {
-            var transport = Transport.Start(node, [script], workspace.Path);
-            var started = new RpcPeer(transport);
-            peer = started;
-            IsRunning = true;
-            transport.OnStderr = text => Intelligence.Log("Extensions", text);
-            // After a restart the host before this one may still be finishing; only the latest is heard.
-            bool Heeded() => IsRunning && ReferenceEquals(peer, started);
-            transport.OnExit = code =>
-            {
-                if (Heeded()) Exited(code);
-            };
-            started.OnNotification = (method, parameters) =>
-            {
-                if (Heeded()) Notified(method, parameters as JsonObject ?? []);
-            };
-            started.OnRequest = (method, parameters, reply) =>
-            {
-                if (Heeded()) Requested(method, parameters as JsonObject ?? [], reply);
-                else reply(null, new RpcFailure(-1, "The extensions are stopping"));
-            };
-            Intelligence.Log("Extensions", $"Starting {extensions.Count} extension{(extensions.Count == 1 ? "" : "s")} with {node}\n");
-            var storage = Path.Combine(AppPaths.SupportDirectory, "extension-storage");
-            var parameters = new JsonObject
-            {
-                ["folders"] = new JsonArray(new JsonObject { ["path"] = workspace.Path, ["name"] = workspace.Name }),
-                ["configuration"] = Configuration(),
-                ["themeKind"] = ThemeKind,
-                ["webviews"] = JsonX.List(Views.WaitingIds),
-                ["tabs"] = Views.OpenTabs,
-                ["extensions"] = JsonX.List(extensions.Select(ext => (JsonNode?)new JsonObject { ["path"] = ext.Path })),
-                ["env"] = new JsonObject
-                {
-                    ["globalStorage"] = Path.Combine(storage, "global"),
-                    ["workspaceStorage"] = Path.Combine(storage, "workspaces", workspace.Id),
-                    ["logs"] = Path.Combine(AppPaths.SupportDirectory, "extension-logs"),
-                    ["machineId"] = ExtensionCatalog.MachineId,
-                    ["appRoot"] = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory),
-                },
-            };
-            started.Request("initialize", parameters, (_, failure) =>
-            {
-                // Stopped, or started again, before it had answered.
-                if (!Heeded()) return;
-                if (failure is not null)
-                {
-                    Problem = $"The extension host did not start: {failure.Message}";
-                    Intelligence.Log("Extensions", Problem + "\n");
-                    Stop();
-                    return;
-                }
-                Intelligence.Extensions = this;
-                Intelligence.ResyncAll();
-                IsReady = true;
-                Views.HostReady();
-                if (workspace.ActiveEditor is { } editor) ActiveEditorChanged(editor);
-            });
-            return null;
+            Refuse("The extension host is missing from this copy of Utopia.");
+            return;
         }
-        catch (CoreFailure error)
+        Transport.StartAsync(node, [script], workspace.Path, (transport, failure) =>
         {
-            Intelligence.Log("Extensions", $"The extension host could not be started: {error.Message}\n");
-            return error.Message;
-        }
+            if (launch != launches)
+            {
+                // Stopped, or started again, while Windows was starting this one.
+                transport?.Stop();
+                return;
+            }
+            if (transport is null)
+            {
+                Intelligence.Log("Extensions", $"The extension host could not be started: {failure}\n");
+                Refuse(failure ?? "The extension host could not be started.");
+                return;
+            }
+            starting = false;
+            Problem = null;
+            Begin(transport, extensions, node, machine);
+        });
+    }
+
+    private void Begin(Transport transport, List<InstalledCode> extensions, string node, string machine)
+    {
+        var started = new RpcPeer(transport);
+        peer = started;
+        IsRunning = true;
+        transport.OnStderr = text => Intelligence.Log("Extensions", text);
+        // After a restart the host before this one may still be finishing; only the latest is heard.
+        bool Heeded() => IsRunning && ReferenceEquals(peer, started);
+        transport.OnExit = code =>
+        {
+            if (Heeded()) Exited(code);
+        };
+        started.OnNotification = (method, parameters) =>
+        {
+            if (Heeded()) Notified(method, parameters as JsonObject ?? []);
+        };
+        started.OnRequest = (method, parameters, reply) =>
+        {
+            if (Heeded()) Requested(method, parameters as JsonObject ?? [], reply);
+            else reply(null, new RpcFailure(-1, "The extensions are stopping"));
+        };
+        Intelligence.Log("Extensions", $"Starting {extensions.Count} extension{(extensions.Count == 1 ? "" : "s")} with {node}\n");
+        var storage = Path.Combine(AppPaths.SupportDirectory, "extension-storage");
+        var parameters = new JsonObject
+        {
+            ["folders"] = new JsonArray(new JsonObject { ["path"] = workspace.Path, ["name"] = workspace.Name }),
+            ["configuration"] = Configuration(),
+            ["themeKind"] = ThemeKind,
+            ["webviews"] = JsonX.List(Views.WaitingIds),
+            ["tabs"] = Views.OpenTabs,
+            ["extensions"] = JsonX.List(extensions.Select(ext => (JsonNode?)new JsonObject { ["path"] = ext.Path })),
+            ["env"] = new JsonObject
+            {
+                ["globalStorage"] = Path.Combine(storage, "global"),
+                ["workspaceStorage"] = Path.Combine(storage, "workspaces", workspace.Id),
+                ["logs"] = Path.Combine(AppPaths.SupportDirectory, "extension-logs"),
+                ["machineId"] = machine,
+                ["appRoot"] = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory),
+            },
+        };
+        started.Request("initialize", parameters, (_, failure) =>
+        {
+            // Stopped, or started again, before it had answered.
+            if (!Heeded()) return;
+            if (failure is not null)
+            {
+                Problem = $"The extension host did not start: {failure.Message}";
+                Intelligence.Log("Extensions", Problem + "\n");
+                Stop();
+                return;
+            }
+            Intelligence.Extensions = this;
+            Intelligence.ResyncAll();
+            IsReady = true;
+            Perf.SayOnce("the extensions were ready");
+            Views.HostReady();
+            if (workspace.ActiveEditor is { } editor) ActiveEditorChanged(editor);
+        });
     }
 
     public void Stop()
     {
+        // A start that is still on its way is called off.
+        launches++;
+        starting = false;
         if (!IsRunning) return;
         IsRunning = false;
         IsReady = false;
@@ -713,14 +924,17 @@ internal sealed partial class ExtensionHost(WorkspaceController workspace) : ICo
                     reply(new JsonObject { ["text"] = openEditor.Text, ["languageId"] = openEditor.LanguageId, ["version"] = openEditor.DocumentVersion }, null);
                     return;
                 }
-                try
+                // Read off the window's thread: an extension may ask for the files
+                // of a workspace one after another, and each read waits on the disk
+                // and on whatever checks a file as it is opened.
+                var docLanguage = LanguageId.ForPath(docPath);
+                Core.Background(() =>
                 {
-                    reply(new JsonObject { ["text"] = File.ReadAllText(docPath), ["languageId"] = LanguageId.ForPath(docPath), ["version"] = 1 }, null);
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-                {
-                    reply(null, null);
-                }
+                    JsonObject? read = null;
+                    try { read = new JsonObject { ["text"] = File.ReadAllText(docPath), ["languageId"] = docLanguage, ["version"] = 1 }; }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+                    Ui.Post(() => reply(read, null));
+                });
                 break;
             case "workspace.applyEdit":
                 reply(JsonValue.Create(p.Obj("edit") is { } edit && Intelligence.Apply(edit)), null);

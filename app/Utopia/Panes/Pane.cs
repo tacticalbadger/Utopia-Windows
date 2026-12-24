@@ -3,10 +3,43 @@ using System.Runtime.InteropServices;
 namespace Utopia;
 
 /// <summary>One dockable pane. Subclasses supply the view.</summary>
-internal abstract class Pane(WorkspaceController workspace, PaneRef pane)
+internal abstract class Pane
 {
-    public WorkspaceController Workspace { get; } = workspace;
-    public PaneRef Ref { get; } = pane;
+    public WorkspaceController Workspace { get; }
+    public PaneRef Ref { get; }
+
+    protected Pane(WorkspaceController workspace, PaneRef pane)
+    {
+        Workspace = workspace;
+        Ref = pane;
+        // The ones that are gone are struck off as the list grows: a long day
+        // of opening and closing leaves no more here than is still held.
+        if (Made.Count >= tidyAt)
+        {
+            Made.RemoveAll(made => !made.TryGetTarget(out _));
+            tidyAt = Math.Max(64, Made.Count * 2);
+        }
+        Made.Add(new WeakReference<Pane>(this));
+    }
+
+    // Every pane made, for as long as anything still holds it. Asked for
+    // after tabs have been opened and closed many times, it says whether a
+    // closed pane was let go: one that was not keeps its views, and a
+    // terminal its eight thousand lines, for as long as the app runs.
+    private static readonly List<WeakReference<Pane>> Made = [];
+    private static int tidyAt = 64;
+
+    /// <summary>How many panes of each kind are still held, counted on the window's thread after the memory has been tidied.</summary>
+    public static string Alive()
+    {
+        Made.RemoveAll(made => !made.TryGetTarget(out _));
+        var kinds = new SortedDictionary<string, int>(StringComparer.Ordinal);
+        foreach (var made in Made)
+        {
+            if (made.TryGetTarget(out var pane)) kinds[pane.GetType().Name] = kinds.GetValueOrDefault(pane.GetType().Name) + 1;
+        }
+        return string.Join(" ", kinds.Select(kind => $"{kind.Key}={kind.Value}"));
+    }
 
     public abstract FrameworkElement View { get; }
     public virtual string Title => Ref.DefaultTitle;

@@ -109,23 +109,45 @@ internal static class WorkerRules
 internal sealed class RecentBytes(int limit = 262_144)
 {
     private readonly int limit = Math.Max(0, limit);
-    private byte[] buffer = [];
+    // A ring: what arrives takes the place of the oldest, and nothing else
+    // is moved. A program prints in pieces of a few hundred bytes, thousands
+    // of them a second, and for each of them everything kept was copied to
+    // a new place: a second of a flood cost most of a second.
+    private byte[] ring = [];
+    private int start, count;
 
-    public byte[] Bytes => buffer;
+    /// <summary>What is kept, oldest first: a copy, made when it is asked for.</summary>
+    public byte[] Bytes
+    {
+        get
+        {
+            var all = new byte[count];
+            var first = Math.Min(count, ring.Length - start);
+            ring.AsSpan(start, first).CopyTo(all);
+            ring.AsSpan(0, count - first).CopyTo(all.AsSpan(first));
+            return all;
+        }
+    }
 
     public void Append(ReadOnlySpan<byte> more)
     {
+        if (limit == 0 || more.Length == 0) return;
+        if (ring.Length == 0) ring = new byte[limit];
+        // More than is kept at all: its end is everything.
         if (more.Length >= limit)
         {
-            buffer = more[(more.Length - limit)..].ToArray();
+            more[^limit..].CopyTo(ring);
+            start = 0;
+            count = limit;
             return;
         }
-        var total = buffer.Length + more.Length;
-        var drop = Math.Max(0, total - limit);
-        var next = new byte[total - drop];
-        buffer.AsSpan(drop).CopyTo(next);
-        more.CopyTo(next.AsSpan(buffer.Length - drop));
-        buffer = next;
+        var end = (start + count) % limit;
+        var first = Math.Min(more.Length, limit - end);
+        more[..first].CopyTo(ring.AsSpan(end));
+        more[first..].CopyTo(ring);
+        var over = Math.Max(0, count + more.Length - limit);
+        start = (start + over) % limit;
+        count = Math.Min(limit, count + more.Length);
     }
 }
 

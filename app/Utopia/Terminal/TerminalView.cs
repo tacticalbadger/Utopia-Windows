@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Windows.Controls.Primitives;
+using System.Windows.Threading;
 
 namespace Utopia.Terminal;
 
@@ -47,7 +49,7 @@ internal sealed class TerminalView : Grid
     {
         Emulator = Wire(new TerminalEmulator(cols, rows));
         surface = new Surface(this);
-        bar = new ScrollBar { Orientation = Orientation.Vertical, Width = 10, HorizontalAlignment = HorizontalAlignment.Right, Opacity = 0.7, Visibility = Visibility.Collapsed };
+        bar = new ScrollBar { Orientation = Orientation.Vertical, Width = 10, HorizontalAlignment = HorizontalAlignment.Right, Opacity = 0.7, Visibility = Visibility.Collapsed, Minimum = 0 };
         bar.ValueChanged += (_, _) =>
         {
             if (settingBar) return;
@@ -153,23 +155,65 @@ internal sealed class TerminalView : Grid
     /// <summary>Takes what the program printed. Called on the window's thread.</summary>
     public void Feed(ReadOnlySpan<byte> data)
     {
+        var began = Stopwatch.GetTimestamp();
         var before = Emulator.ScrollbackCount;
         Emulator.Feed(data);
+        TerminalStats.Took(data.Length, began);
         // While the user is looking at earlier lines, they stay where they are.
         if (viewOffset > 0) viewOffset = Math.Min(Emulator.ScrollbackCount, viewOffset + Math.Max(0, Emulator.ScrollbackCount - before));
-        Refresh();
+        Changed();
     }
 
+    /// <summary>
+    /// The least time between two drawings of what a program printed. A
+    /// display shows no more than this, and a program can print a thousand
+    /// pieces in a second: drawn for each, the window did little else.
+    /// </summary>
+    internal static readonly TimeSpan Frame = TimeSpan.FromMilliseconds(16);
+    private long shownAt;
+    private DispatcherTimer? showLater;
+
+    /// <summary>
+    /// What the program printed has changed the screen. It is drawn now if
+    /// nothing was drawn lately, and else once, when a frame's time is up,
+    /// however much more arrives before then.
+    /// </summary>
+    private void Changed()
+    {
+        if (showLater is { IsEnabled: true }) return;
+        var since = Stopwatch.GetElapsedTime(shownAt);
+        if (since >= Frame)
+        {
+            Refresh();
+            return;
+        }
+        if (showLater is null)
+        {
+            // At the priority of drawing: ahead of the next piece of output, which waits behind it.
+            showLater = new DispatcherTimer(DispatcherPriority.Render, Dispatcher);
+            showLater.Tick += (_, _) => Refresh();
+        }
+        showLater.Interval = Frame - since;
+        showLater.Start();
+    }
+
+    /// <summary>Draws the screen as it is now, and puts the scroll bar where it belongs.</summary>
     private void Refresh()
     {
-        settingBar = true;
+        showLater?.Stop();
+        shownAt = Stopwatch.GetTimestamp();
         var count = Emulator.ScrollbackCount;
-        bar.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        bar.Minimum = 0;
-        bar.Maximum = count;
-        bar.ViewportSize = Emulator.Rows;
-        bar.LargeChange = Math.Max(1, Emulator.Rows - 1);
-        bar.Value = count - viewOffset;
+        var rows = Emulator.Rows;
+        var visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var large = Math.Max(1, rows - 1);
+        var value = count - viewOffset;
+        // The bar is told only what has changed: each of these has it lay itself out again.
+        settingBar = true;
+        if (bar.Visibility != visibility) bar.Visibility = visibility;
+        if (bar.Maximum != count) bar.Maximum = count;
+        if (bar.ViewportSize != rows) bar.ViewportSize = rows;
+        if (bar.LargeChange != large) bar.LargeChange = large;
+        if (bar.Value != value) bar.Value = value;
         settingBar = false;
         surface.InvalidateVisual();
     }
@@ -617,6 +661,7 @@ internal sealed class TerminalView : Grid
 
         protected override void OnRender(DrawingContext dc)
         {
+            var began = Stopwatch.GetTimestamp();
             Measure();
             var emulator = owner.Emulator;
             var dip = Ui.PixelsPerDip(this);
@@ -758,6 +803,7 @@ internal sealed class TerminalView : Grid
                     dc.DrawRectangle(null, owner.cursorColor.Pen(1), new Rect(at.X + 0.5, at.Y + 0.5, Math.Max(0, at.Width - 1), Math.Max(0, at.Height - 1)));
                 }
             }
+            TerminalStats.Drew(emulator.Rows, began);
         }
 
         private Color Ink(Cell cell)

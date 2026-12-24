@@ -43,6 +43,9 @@ internal sealed class SettingsView : ScrollViewer
         {
             Unhook();
             Notices.ThemeChanged += Rebuild;
+            // The themes extensions bring are read after launch, and may arrive
+            // while the settings are on show.
+            Notices.ThemeCatalogChanged += Rebuild;
             Notices.SettingsChanged += Rebuild;
             Notices.UpdateChanged += Rebuild;
             Rebuild();
@@ -54,6 +57,7 @@ internal sealed class SettingsView : ScrollViewer
     private void Unhook()
     {
         Notices.ThemeChanged -= Rebuild;
+        Notices.ThemeCatalogChanged -= Rebuild;
         Notices.SettingsChanged -= Rebuild;
         Notices.UpdateChanged -= Rebuild;
     }

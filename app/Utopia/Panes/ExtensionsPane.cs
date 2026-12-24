@@ -205,7 +205,11 @@ internal sealed class ExtensionsView : ScrollViewer
             Unhook();
             Notices.ThemeChanged += Rebuild;
             Notices.ExtensionsChanged += Rebuild;
+            // What is installed is read on another thread, and may arrive while the list is on show.
+            Notices.ExtensionListChanged += Rebuild;
             Rebuild();
+            // An extension put in the folder by hand since it was read is found now.
+            ExtensionCatalog.LookAgain();
         };
         Unloaded += (_, _) => Unhook();
         Rebuild();
@@ -215,6 +219,7 @@ internal sealed class ExtensionsView : ScrollViewer
     {
         Notices.ThemeChanged -= Rebuild;
         Notices.ExtensionsChanged -= Rebuild;
+        Notices.ExtensionListChanged -= Rebuild;
     }
 
     private Border Box(StackPanel inside) => new()

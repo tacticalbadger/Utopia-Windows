@@ -197,6 +197,7 @@ internal sealed class AllianceCenter
 
     private void Unlisten()
     {
+        Transport.Settle();
         try { Core.CallNode("alliance.unlisten"); }
         catch (CoreFailure) { }
         Listening = false;
@@ -355,6 +356,7 @@ internal sealed class AllianceCenter
 
     private static void Close(int link)
     {
+        Transport.Settle();
         try { Core.CallNode("alliance.close", new { link }); }
         catch (CoreFailure) { }
     }

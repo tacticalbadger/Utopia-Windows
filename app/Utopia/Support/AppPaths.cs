@@ -10,6 +10,7 @@ internal static class AppPaths
 {
     public const string SupportDirectoryVariable = "UTOPIA_SUPPORT_DIR";
     public const string LogPathVariable = "UTOPIA_LOG_PATH";
+    public const string HomeDirectoryVariable = "UTOPIA_HOME_DIR";
 
     private static string? Override(string name) =>
         Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : null;
@@ -48,8 +49,14 @@ internal static class AppPaths
     /// </summary>
     public static string WebviewDirectory => Path.Combine(Trial ?? Local, "webview");
 
-    /// <summary>The user's own folder, which "~" stands for in what is shown.</summary>
-    public static string Home { get; } = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    /// <summary>
+    /// The user's own folder, which "~" stands for in what is shown, and where
+    /// VS Code keeps the extensions it was given. A run on a settings folder
+    /// of its own may name another (<c>UTOPIA_HOME_DIR</c>), so that a check
+    /// can say what VS Code has installed; the everyday app takes no such word.
+    /// </summary>
+    public static string Home { get; } = (Trial is not null ? Override(HomeDirectoryVariable) : null)
+        ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     private static string Made(string folder)
     {

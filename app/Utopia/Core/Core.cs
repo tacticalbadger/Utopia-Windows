@@ -61,16 +61,20 @@ internal static unsafe class Core
     /// <summary>Calls a core method and returns what is under "ok" in its reply.</summary>
     public static JsonNode? CallNode(string method, object? args = null)
     {
-        string reply;
+        // Said in the log if the window is kept waiting for it: see Perf.
+        using var doing = Perf.Doing(method);
+        JsonObject? envelope;
         fixed (byte* m = Utf8Z(method))
         fixed (byte* a = Utf8Z(Text(args)))
         {
             var pointer = utopia_call(m, a);
             if (pointer == IntPtr.Zero) throw new CoreFailure($"The core gave no reply to {method}");
-            try { reply = Marshal.PtrToStringUTF8(pointer) ?? ""; }
+            // Read as the bytes the core wrote. Made into a string first, a
+            // long reply (a history, a search) was held three times over.
+            try { envelope = JsonNode.Parse(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)pointer)) as JsonObject; }
             finally { utopia_free_string(pointer); }
         }
-        var envelope = JsonNode.Parse(reply) as JsonObject ?? throw new CoreFailure($"The core gave an empty reply to {method}");
+        if (envelope is null) throw new CoreFailure($"The core gave an empty reply to {method}");
         if (envelope["err"] is JsonValue error) throw new CoreFailure(error.ToString());
         return envelope["ok"];
     }
@@ -154,9 +158,9 @@ internal static unsafe class Core
         {
             try
             {
-                var text = Marshal.PtrToStringUTF8(json);
-                if (text is null) return;
-                if (JsonNode.Parse(text) is JsonObject message) Event?.Invoke(message);
+                if (json == IntPtr.Zero) return;
+                // Read as the bytes the core wrote, not made into a string first: see CallNode.
+                if (JsonNode.Parse(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)json)) is JsonObject message) Event?.Invoke(message);
             }
             catch (Exception error) { Log.Error("an event from the core could not be read", error); }
         };

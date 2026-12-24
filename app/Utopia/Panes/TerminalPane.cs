@@ -5,17 +5,42 @@ namespace Utopia;
 
 /// <summary>
 /// Carries what a program prints from the thread that reads it to the
-/// window's thread, a batch at a time, and holds the reader back when the
-/// window cannot keep up (a program that prints a whole file at once).
+/// window's thread, and holds the reader back when the window cannot keep
+/// up (a program that prints a whole file at once).
+///
+/// The window's thread takes it in turns of a few milliseconds, and each
+/// turn waits its place behind keys, clicks and drawing. A program that
+/// prints without end then slows nothing but itself: before, its output was
+/// taken all at once and ahead of everything, and the whole window stood
+/// still for as long as it came.
 /// </summary>
 internal sealed class OutputPump(Action<byte[]> deliver)
 {
-    private const int MostWaiting = 4 * 1024 * 1024;
+    /// <summary>How much may wait for the window before the reader is held back. What waits is still printed after Ctrl+C.</summary>
+    private const int MostWaiting = 1024 * 1024;
+
+    /// <summary>How long one turn on the window's thread goes on taking output in.</summary>
+    internal static readonly TimeSpan Turn = TimeSpan.FromMilliseconds(6);
 
     private readonly object gate = new();
-    private List<byte[]> waiting = [];
+    private readonly Queue<byte[]> waiting = new();
     private int waitingBytes;
     private bool scheduled;
+
+    /// <summary>
+    /// Asks the window's thread for a turn. Below the priority of input, so
+    /// that a key or a click, and the drawing they lead to, come first.
+    /// A test puts its own in its place.
+    /// </summary>
+    internal Action<Action> Later = work =>
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted) return;
+        dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, work);
+    };
+
+    /// <summary>The time now, in the stopwatch's ticks. A test puts its own in its place.</summary>
+    internal Func<long> Now = System.Diagnostics.Stopwatch.GetTimestamp;
 
     /// <summary>Called on the reader's thread.</summary>
     public void Add(byte[] bytes)
@@ -23,27 +48,68 @@ internal sealed class OutputPump(Action<byte[]> deliver)
         lock (gate)
         {
             while (waitingBytes > MostWaiting) Monitor.Wait(gate, 250);
-            waiting.Add(bytes);
+            waiting.Enqueue(bytes);
             waitingBytes += bytes.Length;
             if (scheduled) return;
             scheduled = true;
         }
-        Ui.Post(Drain);
+        Later(Take);
     }
 
-    /// <summary>Hands over everything that is waiting. Called on the window's thread.</summary>
-    public void Drain()
+    /// <summary>How much is waiting for the window's thread.</summary>
+    internal int WaitingBytes
     {
-        List<byte[]> batch;
+        get { lock (gate) return waitingBytes; }
+    }
+
+    private bool Next(out byte[] bytes)
+    {
         lock (gate)
         {
-            batch = waiting;
-            waiting = [];
-            waitingBytes = 0;
-            scheduled = false;
+            if (!waiting.TryDequeue(out bytes!))
+            {
+                scheduled = false;
+                return false;
+            }
+            waitingBytes -= bytes.Length;
             Monitor.PulseAll(gate);
+            return true;
         }
-        foreach (var bytes in batch) deliver(bytes);
+    }
+
+    /// <summary>One turn: hands over what is waiting until the turn is up, then gives way and asks for another.</summary>
+    private void Take()
+    {
+        var until = Now() + (long)(Turn.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+        while (Next(out var bytes))
+        {
+            deliver(bytes);
+            if (Now() < until) continue;
+            // More may be waiting, and still is "scheduled": the next turn takes it.
+            Later(Take);
+            return;
+        }
+    }
+
+    /// <summary>
+    /// Hands over everything that is waiting, now, however long it takes:
+    /// for when the program has ended and what it printed last must be
+    /// there before anything is said of the ending. On the window's thread.
+    /// </summary>
+    public void Drain()
+    {
+        while (true)
+        {
+            byte[] bytes;
+            lock (gate)
+            {
+                // Left "scheduled" as it is: a turn already asked for finds nothing and says so.
+                if (!waiting.TryDequeue(out bytes!)) return;
+                waitingBytes -= bytes.Length;
+                Monitor.PulseAll(gate);
+            }
+            deliver(bytes);
+        }
     }
 }
 
@@ -191,7 +257,11 @@ internal class TerminalPane : Pane
             var folder = Directory ?? Workspace.Path;
             if (!Paths.IsDirectory(folder)) folder = AppPaths.Home;
             var console = PseudoConsole.Start(CommandLine.For(program, args), folder, EnvironmentFor(ExtraEnvironment), Terminal.Columns, Terminal.RowCount);
-            var carrier = new OutputPump(bytes => Terminal.Feed(bytes));
+            var carrier = new OutputPump(bytes =>
+            {
+                Perf.SayOnce("a terminal had its first words");
+                Terminal.Feed(bytes);
+            });
             pty = console;
             pump = carrier;
             console.Output += carrier.Add;
