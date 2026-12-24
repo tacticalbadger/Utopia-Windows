@@ -671,6 +671,38 @@ the core is as it was but for its version number, and a test program
 built afresh asks about the firewall (Alliance's tests listen), which is
 the owner's to answer.
 
+The release is `v0.3.6` on this repository: **published 2026-12-24 as
+build 8**, from commit `952c6ac`, with the installer, the disc image and
+the archive for each processor, the feed and the checksums. `main` is
+ahead of it by this note.
+
+What was run of the packages, on the ARM64 PC they were built on: **all
+106 checks of `test-panes.ps1` on each package's folder**, the x64 one
+under Windows' emulation, where the limits of the terminal and load parts
+held as well; and four starts of each on the trial folder, the ARM64
+package's window drawn after 351 to 474 ms and the x64 one's, emulated,
+after 838 to 856 (one of those four logged a wait of 207 ms, which was
+not looked into). **The installers were not run**, as before: the
+owner's own copy is installed here under the same id, and a trial
+install would take over its entry.
+
+Every file on the release was compared with what was built (length and
+SHA-256), and the tag is on `952c6ac`. And **a copy of the published
+0.3.5 took the update**: on a trial folder, pointed at the published feed
+(`--updater-feed`), it found 0.3.6, fetched and verified it with Install
+Update pressed for it, and with Install and Restart pressed put it in
+its own place and started again as 0.3.6 build 8. That start, of files
+written a second before, is the nearest to a cold one that was had: the
+window was drawn after 696 ms, 300 of them before the app's own code
+ran, where a warm start has 70.
+
+The owner's installed copy will be offered 0.3.6 by its daily look, or
+from Help > Check for Updates.
+
+The branch `perf-0.3.6` is kept on this PC and not pushed: the measuring,
+the three agents' commits and the merges, 18 commits whose tree is that
+of `952c6ac`. The agents' worktrees and their branches are gone.
+
 The owner still has to keep a copy of the update key:
 `tools\update-key.ps1 -Export <file>`, into a password manager, then
 delete the file.
